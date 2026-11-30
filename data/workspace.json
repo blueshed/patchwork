@@ -1,0 +1,17 @@
+{
+  "cards": [
+    {
+      "tag": "hello-greeting",
+      "ref": "doc://welcome"
+    },
+    {
+      "tag": "summary-bar",
+      "ref": "doc://summary"
+    },
+    {
+      "tag": "checklist-card",
+      "ref": "doc://checklist",
+      "dataItemTag": "checklist-item"
+    }
+  ]
+}

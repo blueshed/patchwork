@@ -2,6 +2,94 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.2] - 2026-11-30
+
+### Changed
+- Moved pure Web Components into `src/client/components/` (`hello-greeting.ts`, `summary-bar.ts`, `checklist-card.ts`, `checklist-item.ts`) to separate UI components from the generic Light DOM runtime in `src/client/`.
+
+## [0.7.1] - 2026-11-30
+
+### Fixed
+- Multiplexed all `[data-doc]` document subscriptions and RFC 6902 patches over a single `/ws` WebSocket per page/browser (`src/server.ts`, `src/client/dom-sync.ts`) instead of opening one WebSocket per element.
+
+## [0.7.0] - 2026-11-30
+
+### Added
+- RFC 6902 `diffJson()` and exported JSON Pointer/record helpers in `src/json-patch.ts`.
+- Unified Document & Derived View graph in `src/store.ts` (`defineView`, cycle detection, topological recomputation with minimal `diffJson` patch emissions, `subscribe`, `listInfo`, and read-only view enforcement).
+- `src/views.ts` defining the `summary` derived view from `welcome` + `checklist`, paired with `<summary-bar>` (`src/client/summary-bar.ts`).
+- Live `doc://` document links (`data/workspace.json`) with recursive cycle-guarded SSR in `src/server.ts`, link-safe DOM patching in `src/client/dom-patch.ts`, and `MutationObserver`-driven `observeDomDocuments()` in `src/client/dom-sync.ts`.
+- Declarative single-field text bindings via `data-field` (used by `<title data-doc="welcome" data-field="greeting">`).
+
+### Changed
+- Eliminated duplicated pointer/index/record/tag helpers across `src/json-patch.ts`, `src/client/dom-patch.ts`, and `src/server.ts`.
+- Removed all `welcome`-specific special-casing from `src/server.ts` (dropped hardcoded `<title>` logic and legacy `/ws` route), `src/client/hello-greeting.ts` (removed `document.title` side effect), and `src/mcp.ts` (removed `trigger_toast`, `welcome` defaults, and client/type imports).
+- Deleted unused `src/types.ts`.
+
+## [0.6.0] - 2026-11-30
+
+### Added
+- Light DOM patch applier (`src/client/dom-patch.ts`) translating RFC 6902 JSON Patch operations directly into HTML attributes and slotted child element mutations (`add`, `remove`, `replace`, `move`, `copy`).
+- Generic WebSocket-to-DOM sync controller (`src/client/dom-sync.ts`) connecting every `[data-doc]` element to `/ws/:doc`, forwarding bubbling `doc-patch` events, applying incoming patches directly to Light DOM, and dispatching `doc-patched`.
+- Pure `<checklist-item>` Web Component (`src/client/checklist-item.ts`) rendering `<wa-checkbox>` and remove button in Shadow DOM from `text` and boolean `done` attributes.
+
+### Changed
+- Eliminated `<script id="app-state">` and component-local `this.state` copies — Light DOM is now the single client-side data store and Shadow DOM is pure presentation.
+- Updated `src/server.ts` SSR (`HTMLRewriter`) to render primitive attributes (with HTML boolean semantics) and slotted `<itemTag slot="key" ...>` Light DOM children directly from `data/*.json`.
+- Refactored `<hello-greeting>` (`src/client/hello-greeting.ts`) and `<checklist-card>` (`src/client/checklist-card.ts`) into transport-agnostic Shadow DOM views observing attributes, `<slot name="items">` (`slotchange`), and child `done` attribute mutations (`MutationObserver`).
+- Removed `src/client/synced-element.ts` and `src/client/ws-patch-client.ts`.
+
+## [0.5.0] - 2026-11-30
+
+### Added
+- Generic `SyncedElement<T>` base class (`src/client/synced-element.ts`) for drop-in document-backed Web Components (`data-doc="<name>"`) with automatic `#app-state` hydration, WebSocket JSON Patch sync, and `app-toast` event dispatch.
+- Second live document module: `data/checklist.json` + `<checklist-card>` (`src/client/checklist-card.ts`) with live checkbox toggling, item creation, and deletion synced across tabs and via MCP.
+- `create_document` MCP tool and `JsonDocumentStore.create()` / `JsonDocumentStore.getAll()`.
+- `plus` and `trash-2` Lucide icons in `src/client/icons.ts`.
+
+### Changed
+- Moved browser files into `src/client/`.
+- Made server SSR in `src/server.ts` completely generic across all `[data-doc]` elements and `#app-state` with zero per-document hardcoding.
+- Refactored `<hello-greeting>` (`src/client/hello-greeting.ts`) to extend `SyncedElement<WelcomeData>` and reduced `src/client/app.ts` to a thin generic shell.
+
+## [0.4.0] - 2026-11-30
+
+### Added
+- Streamable HTTP MCP server at `POST /mcp` (`src/mcp.ts`) and stdio bridge (`bun run mcp`) sharing the live `JsonDocumentStore` and WebSocket broadcast channel.
+- MCP tools: `list_documents`, `get_document`, `patch_document`, and `trigger_toast` — every patch persists to `data/*.json` and pushes live updates to all connected browsers.
+- MCP resources (`resources/list`, `resources/read`) exposing `doc://<name>` JSON documents.
+- Curated Lucide icon set (`home`, `sparkles`, `rocket`, `bell`, `check`, `heart`, `sun`, `moon`, `zap`) in `src/icons.ts`.
+
+### Changed
+- Switched `"typecheck"` in `package.json` to Bun's built-in `bun check` and removed the `typescript` dependency.
+
+## [0.3.0] - 2026-11-30
+
+### Added
+- `data/welcome.json` storing greeting text, status, icon, button label, and `toastCount`.
+- Generic RFC 6902 JSON Patch engine (`src/json-patch.ts`) supporting `add`, `remove`, `replace`, `move`, `copy`, and `test`.
+- File-backed `JsonDocumentStore` (`src/store.ts`) with serialized per-document writes and document name validation.
+- Generic WebSocket JSON Patch endpoints (`/ws` and `/ws/:doc`) in `src/server.ts` broadcasting applied patches to all connected subscribers.
+- Reconnecting browser `PatchClient` (`src/ws-patch-client.ts`) for sending and applying RFC 6902 JSON Patches.
+- `toast-count` attribute and `<wa-badge>` counter in `<hello-greeting>`.
+
+### Changed
+- Rendered `/` HTML dynamically from `data/welcome.json` via Bun's `HTMLRewriter` while preserving Bun HTML bundling and HMR.
+- Updated `src/app.ts` so triggering a toast sends a `/toastCount` JSON Patch and every connected page updates and displays the toast in sync.
+
+## [0.2.0] - 2026-11-30
+
+### Added
+- `src/icons.ts` registering Lucide as Web Awesome's default icon library (offline `data:image/svg+xml` data URIs).
+- `src/server.test.ts` covering icon serialization/resolution and dev/prod Bun server routes with `bun test`.
+- `start`, `typecheck`, and `test` scripts in `package.json`.
+
+### Changed
+- Converted `src/app.js` to TypeScript (`src/app.ts`) for full typechecking across `src/`.
+- Updated `src/hello-greeting.ts` and `src/styles.css` to use Web Awesome design tokens (`--wa-*`) and `<wa-icon>`.
+- Made `src/server.ts` environment-aware (`NODE_ENV !== "production"`) and exported `createServer` for testing.
+- Passed the Lucide `home` icon into the Web Awesome toast notification as well.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

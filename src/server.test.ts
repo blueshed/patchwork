@@ -1,0 +1,1336 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getIconLibrary } from "@awesome.me/webawesome/dist/components/icon/library.js";
+import { Home } from "lucide";
+import {
+  applyPatchToElement,
+  parseDocRef,
+  resolveItemTag,
+  setJsonAttribute,
+  toKebabCase,
+  type DomElementLike,
+} from "./client/dom-patch.ts";
+import {
+  createDomSyncClient,
+  type DocPatchedEventDetail,
+  type DocPatchEventDetail,
+} from "./client/dom-sync.ts";
+import {
+  iconNodeToSvg,
+  registerLucideIcons,
+  resolveLucideIcon,
+} from "./client/icons.ts";
+import {
+  applyPatch,
+  diffJson,
+  isJsonPatch,
+  type JsonPatchOperation,
+} from "./json-patch.ts";
+import { runStdioBridge } from "./mcp.ts";
+import { createServer } from "./server.ts";
+import { JsonDocumentStore } from "./store.ts";
+
+class FakeElement extends EventTarget implements DomElementLike {
+  readonly tagName: string;
+  readonly children: FakeElement[] = [];
+  parent: FakeElement | null = null;
+  textContent: string | null = "";
+  private attrs = new Map<string, string>();
+  readonly ownerDocument = {
+    createElement: (tagName: string) => new FakeElement(tagName),
+  };
+
+  constructor(tagName: string) {
+    super();
+    this.tagName = tagName.toUpperCase();
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attrs.has(name);
+  }
+
+  getAttributeNames(): string[] {
+    return [...this.attrs.keys()];
+  }
+
+  appendChild<T extends DomElementLike>(node: T): T {
+    const child = node as unknown as FakeElement;
+    child.remove();
+    child.parent = this;
+    this.children.push(child);
+    return node;
+  }
+
+  insertBefore<T extends DomElementLike>(
+    node: T,
+    ref: DomElementLike | null,
+  ): T {
+    const child = node as unknown as FakeElement;
+    child.remove();
+    child.parent = this;
+    if (ref === null) {
+      this.children.push(child);
+      return node;
+    }
+    const idx = this.children.indexOf(ref as unknown as FakeElement);
+    if (idx === -1) {
+      this.children.push(child);
+    } else {
+      this.children.splice(idx, 0, child);
+    }
+    return node;
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx !== -1) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+}
+
+function openSocket(baseUrl: URL): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const url = new URL("/ws", baseUrl);
+    url.protocol = "ws:";
+    const ws = new WebSocket(url.toString());
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("WebSocket error")), {
+      once: true,
+    });
+  });
+}
+
+function nextMessage(
+  ws: WebSocket,
+  predicate?: (msg: Record<string, unknown>) => boolean,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const onMessage = (event: MessageEvent) => {
+      const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+      if (predicate && !predicate(parsed)) return;
+      cleanup();
+      resolve(parsed);
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error("WebSocket error"));
+    };
+    const cleanup = () => {
+      ws.removeEventListener("message", onMessage);
+      ws.removeEventListener("error", onError);
+    };
+    ws.addEventListener("message", onMessage);
+    ws.addEventListener("error", onError);
+  });
+}
+
+async function mcpPost(
+  baseUrl: URL,
+  body: unknown,
+): Promise<{ status: number; json: Record<string, unknown> | null }> {
+  const res = await fetch(new URL("/mcp", baseUrl), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    json: text ? (JSON.parse(text) as Record<string, unknown>) : null,
+  };
+}
+
+describe("json-patch", () => {
+  test("applies add, replace, remove, copy, move, and test operations", () => {
+    const initial: Record<string, unknown> = {
+      count: 0,
+      items: ["a", "x"],
+      meta: { "a/b": "tilde~val", nested: [1, { k: "v" }] },
+    };
+    const patch: JsonPatchOperation[] = [
+      { op: "test", path: "/count", value: 0 },
+      { op: "test", path: "/meta/nested", value: [1, { k: "v" }] },
+      { op: "replace", path: "/count", value: 1 },
+      { op: "replace", path: "/items/1", value: "z" },
+      { op: "add", path: "/items/-", value: "b" },
+      { op: "copy", from: "/meta/a~1b", path: "/copied" },
+      { op: "move", from: "/copied", path: "/moved" },
+      { op: "remove", path: "/items/0" },
+      { op: "remove", path: "/meta/a~1b" },
+    ];
+
+    const updated = applyPatch(initial, patch);
+    expect(updated).toEqual({
+      count: 1,
+      items: ["z", "b"],
+      meta: { nested: [1, { k: "v" }] },
+      moved: "tilde~val",
+    });
+    expect(initial.count).toBe(0);
+  });
+
+  test("diffs arbitrary JSON documents into minimal RFC 6902 patches", () => {
+    const prev: Record<string, unknown> = {
+      done: 1,
+      total: 3,
+      allDone: false,
+      stale: "remove-me",
+      tags: ["a", "b", "c"],
+      "a/b": 1,
+    };
+    const next = {
+      done: 2,
+      total: 3,
+      allDone: false,
+      added: true,
+      tags: ["a", "B"],
+      "a/b": 2,
+    };
+
+    const patch = diffJson(prev, next);
+    expect(patch).toEqual([
+      { op: "remove", path: "/stale" },
+      { op: "replace", path: "/done", value: 2 },
+      { op: "add", path: "/added", value: true },
+      { op: "replace", path: "/tags/1", value: "B" },
+      { op: "remove", path: "/tags/2" },
+      { op: "replace", path: "/a~1b", value: 2 },
+    ]);
+    expect(applyPatch(prev, patch)).toEqual(next);
+    expect(diffJson(next, next)).toEqual([]);
+
+    const grown = diffJson([1], [1, 2, 3]);
+    expect(applyPatch([1], grown)).toEqual([1, 2, 3]);
+  });
+
+  test("supports root add/replace and validates all patch shapes", () => {
+    const patch: JsonPatchOperation[] = [
+      { op: "replace", path: "", value: { greeting: "Hi" } },
+      { op: "add", path: "", value: { greeting: "Added" } },
+    ];
+    expect(isJsonPatch(patch)).toBe(true);
+    expect(isJsonPatch([{ op: "remove", path: "/a" }])).toBe(true);
+    expect(isJsonPatch([{ op: "move", from: "/a", path: "/b" }])).toBe(true);
+    expect(isJsonPatch([{ op: "copy", from: "/a", path: "/b" }])).toBe(true);
+    expect(isJsonPatch([{ op: "unknown", path: "/a" }])).toBe(false);
+    expect(isJsonPatch([{ op: "add", path: "/a" }])).toBe(false);
+    expect(isJsonPatch([{ op: "move", path: "/a" }])).toBe(false);
+    expect(isJsonPatch([null])).toBe(false);
+    expect(isJsonPatch({ op: "replace", path: "/a", value: 1 })).toBe(false);
+    expect(applyPatch({ greeting: "Old" }, patch)).toEqual({
+      greeting: "Added",
+    });
+  });
+
+  test("handles pointer traversal and error cases without mutating input", () => {
+    const doc = { count: 1, list: ["a"], nested: { ok: true }, scalar: 5 };
+
+    expect(() =>
+      applyPatch(doc, [{ op: "replace", path: "no-slash", value: 2 }]),
+    ).toThrow("Invalid JSON Pointer");
+    expect(() =>
+      applyPatch(doc, [{ op: "remove", path: "" }]),
+    ).toThrow("Cannot remove root");
+    expect(() =>
+      applyPatch(doc, [{ op: "replace", path: "/list/abc", value: "b" }]),
+    ).toThrow("Invalid array index");
+    expect(() =>
+      applyPatch(doc, [{ op: "replace", path: "/list/5", value: "b" }]),
+    ).toThrow("out of bounds");
+    expect(() =>
+      applyPatch(doc, [{ op: "add", path: "/missing/child", value: 1 }]),
+    ).toThrow('Path segment "missing" does not exist');
+    expect(() =>
+      applyPatch(doc, [{ op: "add", path: "/scalar/child", value: 1 }]),
+    ).toThrow("not an object or array");
+    expect(() =>
+      applyPatch(doc, [{ op: "remove", path: "/missing" }]),
+    ).toThrow('Path "/missing" does not exist');
+    expect(() =>
+      applyPatch(doc, [{ op: "test", path: "/missing/key", value: 1 }]),
+    ).toThrow('Path "/missing/key" does not exist');
+    expect(() =>
+      applyPatch(doc, [{ op: "test", path: "/list/0", value: "wrong" }]),
+    ).toThrow("Test operation failed");
+    expect(() =>
+      applyPatch(doc, [
+        { op: "test", path: "/nested", value: { ok: true, extra: 1 } },
+      ]),
+    ).toThrow("Test operation failed");
+    expect(() =>
+      applyPatch(doc, [{ op: "test", path: "/nested", value: null }]),
+    ).toThrow("Test operation failed");
+    expect(() =>
+      applyPatch(doc, [{ op: "add", path: "/list/0/sub", value: 1 }]),
+    ).toThrow("not an object or array");
+
+    expect(doc.count).toBe(1);
+  });
+});
+
+describe("dom-patch", () => {
+  test("parses doc refs, resolves item tags, and maps JSON primitives to HTML attributes", () => {
+    expect(toKebabCase("toastCount")).toBe("toast-count");
+    expect(parseDocRef("doc://checklist")).toBe("checklist");
+    expect(parseDocRef("doc://../bad")).toBeNull();
+    expect(parseDocRef("https://example.com")).toBeNull();
+
+    const el = new FakeElement("hello-greeting");
+    expect(resolveItemTag(el, "cards", { tag: "checklist-card" })).toBe(
+      "checklist-card",
+    );
+    expect(resolveItemTag(el, "cards", { tag: "bad tag!" })).toBe("div");
+
+    setJsonAttribute(el, "toastCount", 7);
+    setJsonAttribute(el, "active", true);
+    setJsonAttribute(el, "tag", "ignored");
+    expect(el.getAttribute("toast-count")).toBe("7");
+    expect(el.getAttribute("active")).toBe("");
+    expect(el.hasAttribute("tag")).toBe(false);
+
+    setJsonAttribute(el, "active", false);
+    setJsonAttribute(el, "toastCount", null);
+    expect(el.hasAttribute("active")).toBe(false);
+    expect(el.hasAttribute("toast-count")).toBe(false);
+  });
+
+  test("supports data-field text bindings on standard HTML elements", () => {
+    const titleEl = new FakeElement("title");
+    titleEl.setAttribute("data-doc", "welcome");
+    titleEl.setAttribute("data-field", "greeting");
+
+    applyPatchToElement(titleEl, [
+      { op: "replace", path: "", value: { greeting: "Hello!", toastCount: 1 } },
+    ]);
+    expect(titleEl.textContent).toBe("Hello!");
+    expect(titleEl.hasAttribute("toast-count")).toBe(false);
+
+    applyPatchToElement(titleEl, [
+      { op: "replace", path: "/greeting", value: "Updated!" },
+    ]);
+    expect(titleEl.textContent).toBe("Updated!");
+
+    applyPatchToElement(titleEl, [{ op: "remove", path: "/greeting" }]);
+    expect(titleEl.textContent).toBe("");
+  });
+
+  test("applies root snapshots, field patches, and slotted child operations in Light DOM", () => {
+    const root = new FakeElement("checklist-card");
+    root.setAttribute("data-doc", "checklist");
+    root.setAttribute("data-item-tag", "checklist-item");
+    root.setAttribute("data-tags-tag", "tag-chip");
+    root.setAttribute("stale-attr", "remove-me");
+
+    applyPatchToElement(root, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          title: "Launch",
+          icon: "check",
+          featured: true,
+          items: [
+            { id: "1", text: "One", done: false },
+            { id: "2", text: "Two", done: true },
+          ],
+          tags: ["alpha"],
+        },
+      },
+    ]);
+
+    expect(root.getAttribute("data-doc")).toBe("checklist");
+    expect(root.getAttribute("title")).toBe("Launch");
+    expect(root.getAttribute("featured")).toBe("");
+    expect(root.hasAttribute("stale-attr")).toBe(false);
+    expect(root.children.length).toBe(3);
+
+    const first = root.children[0]!;
+    const second = root.children[1]!;
+    const chip = root.children[2]!;
+    expect(first.tagName).toBe("CHECKLIST-ITEM");
+    expect(first.getAttribute("slot")).toBe("items");
+    expect(first.getAttribute("text")).toBe("One");
+    expect(first.hasAttribute("done")).toBe(false);
+    expect(second.hasAttribute("done")).toBe(true);
+    expect(chip.tagName).toBe("TAG-CHIP");
+    expect(chip.getAttribute("value")).toBe("alpha");
+
+    applyPatchToElement(root, [
+      { op: "replace", path: "/items/0/done", value: true },
+      { op: "remove", path: "/items/1/done" },
+      {
+        op: "add",
+        path: "/items/-",
+        value: { id: "3", text: "Three", done: false },
+      },
+      {
+        op: "add",
+        path: "/items/0",
+        value: { id: "0", text: "Zero", done: false },
+      },
+      { op: "copy", from: "/items/0", path: "/items/-" },
+      { op: "move", from: "/items/1", path: "/items/0" },
+      {
+        op: "replace",
+        path: "/items/2",
+        value: { id: "2b", text: "Two B", done: true },
+      },
+      { op: "replace", path: "/tags/0", value: "beta" },
+      { op: "remove", path: "/featured" },
+      { op: "remove", path: "/tags" },
+    ]);
+
+    expect(root.hasAttribute("featured")).toBe(false);
+    const items = root.children.filter((c) => c.getAttribute("slot") === "items");
+    expect(items[0]).toBe(first);
+    expect(items.map((c) => c.getAttribute("text"))).toEqual([
+      "One",
+      "Zero",
+      "Two B",
+      "Three",
+      "Zero",
+    ]);
+    expect(items[0]!.hasAttribute("done")).toBe(true);
+    expect(items[2]!.hasAttribute("done")).toBe(true);
+    expect(
+      root.children.filter((c) => c.getAttribute("slot") === "tags"),
+    ).toHaveLength(0);
+
+    applyPatchToElement(root, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          title: "Trimmed",
+          items: [{ id: "1", text: "Updated In Place", done: false }],
+        },
+      },
+    ]);
+    expect(root.children.length).toBe(1);
+    expect(root.children[0]).toBe(first);
+    expect(first.getAttribute("text")).toBe("Updated In Place");
+    expect(first.hasAttribute("done")).toBe(false);
+
+    applyPatchToElement(root, [
+      { op: "replace", path: "/items", value: ["x", "y"] },
+      { op: "remove", path: "/items/1" },
+    ]);
+    expect(root.children.length).toBe(1);
+    expect(root.children[0]!.getAttribute("value")).toBe("x");
+
+    expect(() =>
+      applyPatchToElement(root, [{ op: "replace", path: "bad", value: 1 }]),
+    ).toThrow("Invalid JSON Pointer");
+    expect(() =>
+      applyPatchToElement(root, [{ op: "remove", path: "/items/abc" }]),
+    ).toThrow("Invalid array index");
+    expect(() =>
+      applyPatchToElement(root, [{ op: "remove", path: "/items/99" }]),
+    ).toThrow("out of bounds");
+  });
+
+  test("maps doc:// links to [data-doc] children without clobbering linked state", () => {
+    const board = new FakeElement("main");
+    board.setAttribute("data-doc", "workspace");
+
+    applyPatchToElement(board, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          cards: [
+            { tag: "hello-greeting", ref: "doc://welcome" },
+            {
+              tag: "checklist-card",
+              ref: "doc://checklist",
+              dataItemTag: "checklist-item",
+            },
+          ],
+        },
+      },
+    ]);
+
+    expect(board.children.length).toBe(2);
+    const greeting = board.children[0]!;
+    const checklist = board.children[1]!;
+    expect(greeting.tagName).toBe("HELLO-GREETING");
+    expect(greeting.getAttribute("data-doc")).toBe("welcome");
+    expect(checklist.tagName).toBe("CHECKLIST-CARD");
+    expect(checklist.getAttribute("data-doc")).toBe("checklist");
+    expect(checklist.getAttribute("data-item-tag")).toBe("checklist-item");
+
+    applyPatchToElement(checklist, [
+      {
+        op: "replace",
+        path: "",
+        value: { title: "Hydrated", items: [{ id: "1", text: "A", done: true }] },
+      },
+    ]);
+    expect(checklist.getAttribute("title")).toBe("Hydrated");
+    expect(checklist.children.length).toBe(1);
+
+    applyPatchToElement(board, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          cards: [
+            { tag: "hello-greeting", ref: "doc://welcome" },
+            {
+              tag: "checklist-card",
+              ref: "doc://checklist",
+              dataItemTag: "checklist-item",
+            },
+          ],
+        },
+      },
+    ]);
+    expect(checklist.getAttribute("title")).toBe("Hydrated");
+    expect(checklist.children.length).toBe(1);
+
+    applyPatchToElement(board, [
+      { op: "copy", from: "/cards/1", path: "/cards/-" },
+      { op: "replace", path: "/cards/2/ref", value: "doc://other" },
+      {
+        op: "replace",
+        path: "/cards/0",
+        value: { tag: "summary-bar", ref: "doc://summary" },
+      },
+      { op: "remove", path: "/cards/2/ref" },
+    ]);
+    expect(board.children[0]!.tagName).toBe("SUMMARY-BAR");
+    expect(board.children[0]!.getAttribute("data-doc")).toBe("summary");
+    expect(board.children[2]!.getAttribute("data-item-tag")).toBe("checklist-item");
+    expect(board.children[2]!.hasAttribute("data-doc")).toBe(false);
+  });
+});
+
+describe("icons", () => {
+  test("serializes a Lucide IconNode to valid SVG markup", () => {
+    const svg = iconNodeToSvg(Home);
+    expect(svg).toStartWith("<svg ");
+    expect(svg).toContain('viewBox="0 0 24 24"');
+    expect(svg).toContain('stroke="currentColor"');
+    expect(svg).toContain("<path ");
+    expect(svg).toEndWith("</svg>");
+  });
+
+  test("resolves registered Lucide icons to SVG data URIs", () => {
+    const uri = resolveLucideIcon("home");
+    expect(uri).toStartWith("data:image/svg+xml,");
+    expect(decodeURIComponent(uri)).toContain("<svg ");
+    expect(resolveLucideIcon("sparkles")).toStartWith("data:image/svg+xml,");
+    expect(resolveLucideIcon("trash-2")).toStartWith("data:image/svg+xml,");
+  });
+
+  test("returns an empty string for unknown icon names", () => {
+    expect(resolveLucideIcon("nonexistent-icon")).toBe("");
+  });
+
+  test("registers Lucide as Web Awesome default icon library with mutator", () => {
+    registerLucideIcons();
+    const lib = getIconLibrary("default");
+    expect(lib).toBeDefined();
+    expect(lib?.resolver("home", "", "", false)).toStartWith(
+      "data:image/svg+xml,",
+    );
+
+    const attrs = new Map<string, string>();
+    const fakeSvg = {
+      setAttribute(k: string, v: string) {
+        attrs.set(k, v);
+      },
+    } as unknown as SVGElement;
+    lib?.mutator?.(fakeSvg);
+    expect(attrs.get("fill")).toBe("none");
+    expect(attrs.get("stroke")).toBe("currentColor");
+  });
+});
+
+describe("store", () => {
+  test("validates names, supports chained derived views with diffs, and rejects cycles & view writes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hello-store-"));
+    try {
+      const store = new JsonDocumentStore(dir);
+      await expect(store.get("../etc/passwd")).rejects.toThrow(
+        "Invalid document name",
+      );
+      await expect(store.get("does-not-exist-xyz")).rejects.toThrow(
+        'Document "does-not-exist-xyz" not found',
+      );
+      await store.create("counter", { count: 1 });
+      await expect(store.create("counter", { count: 2 })).rejects.toThrow(
+        'Document "counter" already exists',
+      );
+
+      store.defineView({
+        name: "doubled",
+        deps: ["counter"],
+        compute: ({ counter }) => ({
+          value: (counter as { count: number }).count * 2,
+        }),
+      });
+      store.defineView({
+        name: "label",
+        deps: ["doubled"],
+        compute: ({ doubled }) => ({
+          text: `Value: ${(doubled as { value: number }).value}`,
+        }),
+      });
+
+      expect(() =>
+        store.defineView({ name: "doubled", deps: ["counter"], compute: () => ({}) }),
+      ).toThrow("already defined");
+      expect(() =>
+        store.defineView({ name: "self", deps: ["self"], compute: () => ({}) }),
+      ).toThrow("Circular view dependency");
+      store.defineView({ name: "a", deps: ["b"], compute: () => ({}) });
+      expect(() =>
+        store.defineView({ name: "b", deps: ["a"], compute: () => ({}) }),
+      ).toThrow("Circular view dependency");
+
+      expect(store.isView("doubled")).toBe(true);
+      expect(store.isView("counter")).toBe(false);
+      expect(await store.get("label")).toEqual({ text: "Value: 2" });
+
+      await expect(
+        store.patch("doubled", [{ op: "replace", path: "/value", value: 9 }]),
+      ).rejects.toThrow("read-only derived view");
+      await expect(store.create("doubled", { value: 9 })).rejects.toThrow(
+        "read-only derived view",
+      );
+
+      const events: Array<{ doc: string; patch: JsonPatchOperation[] }> = [];
+      const unsubscribe = store.subscribe((doc, patch) => {
+        events.push({ doc, patch });
+      });
+      await store.patch("counter", [{ op: "replace", path: "/count", value: 5 }]);
+      unsubscribe();
+
+      expect(events).toEqual([
+        { doc: "counter", patch: [{ op: "replace", path: "/count", value: 5 }] },
+        { doc: "doubled", patch: [{ op: "replace", path: "/value", value: 10 }] },
+        { doc: "label", patch: [{ op: "replace", path: "/text", value: "Value: 10" }] },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("server", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "hello-data-"));
+  const initialWelcome = {
+    greeting: "Hello from JSON!",
+    status: "Loaded from welcome.json.",
+    icon: "home",
+    buttonLabel: "Notify",
+    toastCount: 3,
+  };
+  const initialChecklist = {
+    title: "Test Checklist",
+    icon: "check",
+    items: [
+      { id: "1", text: "First item", done: false },
+      { id: "2", text: 'Done & "quoted"', done: true },
+    ],
+  };
+  const initialWorkspace = {
+    cards: [
+      { tag: "hello-greeting", ref: "doc://welcome" },
+      { tag: "summary-bar", ref: "doc://summary" },
+      {
+        tag: "checklist-card",
+        ref: "doc://checklist",
+        dataItemTag: "checklist-item",
+      },
+    ],
+  };
+
+  await Bun.write(
+    join(dataDir, "welcome.json"),
+    `${JSON.stringify(initialWelcome, null, 2)}\n`,
+  );
+  await Bun.write(
+    join(dataDir, "checklist.json"),
+    `${JSON.stringify(initialChecklist, null, 2)}\n`,
+  );
+  await Bun.write(
+    join(dataDir, "workspace.json"),
+    `${JSON.stringify(initialWorkspace, null, 2)}\n`,
+  );
+
+  const devServer = createServer({ port: 0, development: true, dataDir });
+  const prodServer = createServer({ port: 0, development: false, dataDir });
+
+  afterAll(async () => {
+    devServer.stop(true);
+    prodServer.stop(true);
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  test("renders linked documents and derived views recursively into Light DOM SSR", async () => {
+    const res = await fetch(devServer.url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+
+    const html = await res.text();
+    expect(html).toContain(
+      '<title data-doc="welcome" data-field="greeting">Hello from JSON!</title>',
+    );
+    expect(html).toContain('<main data-doc="workspace">');
+    expect(html).toContain(
+      '<hello-greeting slot="cards" data-doc="welcome" greeting="Hello from JSON!"',
+    );
+    expect(html).toContain(
+      '<summary-bar slot="cards" data-doc="summary" title="Hello from JSON!" done="1" total="2" remaining="1" toast-count="3"></summary-bar>',
+    );
+    expect(html).toContain(
+      '<checklist-card slot="cards" data-doc="checklist" data-item-tag="checklist-item" title="Test Checklist" icon="check">',
+    );
+    expect(html).toContain(
+      '<checklist-item slot="items" id="1" text="First item"></checklist-item>',
+    );
+    expect(html).toContain(
+      '<checklist-item slot="items" id="2" text="Done &amp; &quot;quoted&quot;" done></checklist-item>',
+    );
+    expect(html).not.toContain('id="app-state"');
+    expect(html).toContain("<wa-toast");
+  });
+
+  test("serves bundled CSS and JS assets", async () => {
+    const html = await (await fetch(devServer.url)).text();
+    const assetUrls = [...html.matchAll(/(?:href|src)="([^"]+)"/g)].map(
+      (match) => match[1]!,
+    );
+
+    expect(assetUrls.length).toBeGreaterThanOrEqual(2);
+
+    for (const assetUrl of assetUrls) {
+      const res = await fetch(new URL(assetUrl, devServer.url));
+      expect(res.status).toBe(200);
+      const contentType = res.headers.get("content-type") ?? "";
+      expect(
+        contentType.includes("text/css") ||
+          contentType.includes("text/javascript"),
+      ).toBe(true);
+    }
+  });
+
+  test("returns 426 for non-WebSocket requests to /ws", async () => {
+    expect((await fetch(new URL("/ws", devServer.url))).status).toBe(426);
+  });
+
+  test("multiplexes subscriptions, broadcasts, derived view diffs, and errors over a single /ws socket per tab", async () => {
+    const [tabA, tabB] = await Promise.all([
+      openSocket(devServer.url),
+      openSocket(devServer.url),
+    ]);
+
+    try {
+      // Error on missing doc returns error frame without closing the socket
+      const missingWait = nextMessage(tabA);
+      tabA.send(JSON.stringify({ type: "subscribe", doc: "missing-doc" }));
+      const missingErr = await missingWait;
+      expect(missingErr.type).toBe("error");
+      expect(missingErr.doc).toBe("missing-doc");
+      expect(String(missingErr.error)).toContain("not found");
+
+      // Subscribe tabA to welcome, checklist, summary; tabB to welcome
+      const snapWelcomeA = nextMessage(tabA, (m) => m.doc === "welcome");
+      const snapChecklistA = nextMessage(tabA, (m) => m.doc === "checklist");
+      const snapSummaryA = nextMessage(tabA, (m) => m.doc === "summary");
+      const snapWelcomeB = nextMessage(tabB, (m) => m.doc === "welcome");
+
+      tabA.send(JSON.stringify({ type: "subscribe", doc: "welcome" }));
+      tabA.send(JSON.stringify({ type: "subscribe", doc: "checklist" }));
+      tabA.send(JSON.stringify({ type: "subscribe", doc: "summary" }));
+      tabB.send(JSON.stringify({ type: "subscribe", doc: "welcome" }));
+
+      expect((await snapWelcomeA).patch).toEqual([
+        { op: "replace", path: "", value: initialWelcome },
+      ]);
+      expect((await snapWelcomeB).patch).toEqual([
+        { op: "replace", path: "", value: initialWelcome },
+      ]);
+      expect((await snapChecklistA).patch).toEqual([
+        { op: "replace", path: "", value: initialChecklist },
+      ]);
+      expect((await snapSummaryA).patch).toEqual([
+        {
+          op: "replace",
+          path: "",
+          value: {
+            title: "Hello from JSON!",
+            done: 1,
+            total: 2,
+            remaining: 1,
+            allDone: false,
+            toastCount: 3,
+          },
+        },
+      ]);
+
+      // Patching welcome updates tabA, tabB, AND cascades summary diff on tabA
+      const toastPatch: JsonPatchOperation[] = [
+        { op: "replace", path: "/toastCount", value: 4 },
+      ];
+      const waitA = nextMessage(tabA, (m) => m.doc === "welcome");
+      const waitB = nextMessage(tabB, (m) => m.doc === "welcome");
+      const waitSummaryToast = nextMessage(tabA, (m) => m.doc === "summary");
+      tabA.send(
+        JSON.stringify({ type: "patch", doc: "welcome", patch: toastPatch }),
+      );
+
+      expect((await waitA).patch).toEqual(toastPatch);
+      expect((await waitB).patch).toEqual(toastPatch);
+      expect((await waitSummaryToast).patch).toEqual([
+        { op: "replace", path: "/toastCount", value: 4 },
+      ]);
+
+      // Patching checklist cascades minimal diff to summary (allDone -> true!)
+      const checkPatch: JsonPatchOperation[] = [
+        { op: "replace", path: "/items/0/done", value: true },
+      ];
+      const waitCheck = nextMessage(tabA, (m) => m.doc === "checklist");
+      const waitSummaryDone = nextMessage(tabA, (m) => m.doc === "summary");
+      tabA.send(
+        JSON.stringify({ type: "patch", doc: "checklist", patch: checkPatch }),
+      );
+      expect((await waitCheck).patch).toEqual(checkPatch);
+      expect((await waitSummaryDone).patch).toEqual([
+        { op: "replace", path: "/done", value: 2 },
+        { op: "replace", path: "/remaining", value: 0 },
+        { op: "replace", path: "/allDone", value: true },
+      ]);
+
+      // Unsubscribe works cleanly
+      tabB.send(JSON.stringify({ type: "unsubscribe", doc: "welcome" }));
+
+      // Writing to read-only derived view returns error frame on same socket
+      const readOnlyWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send(
+        JSON.stringify({
+          type: "patch",
+          doc: "summary",
+          patch: [{ op: "replace", path: "/done", value: 0 }],
+        }),
+      );
+      expect(String((await readOnlyWait).error)).toContain(
+        "read-only derived view",
+      );
+
+      // SSR immediately reflects both updated source docs and derived view
+      const refreshedHtml = await (await fetch(devServer.url)).text();
+      expect(refreshedHtml).toContain('toast-count="4"');
+      expect(refreshedHtml).toContain(
+        '<summary-bar slot="cards" data-doc="summary" title="Hello from JSON!" done="2" total="2" remaining="0" all-done toast-count="4"></summary-bar>',
+      );
+
+      // Protocol error frames: invalid JSON, invalid envelope, unknown type, bad patch, failing patch
+      const badJsonWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send("{not-json");
+      expect(String((await badJsonWait).error)).toContain("Invalid JSON");
+
+      const badEnvWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send(JSON.stringify({ foo: "bar" }));
+      expect(String((await badEnvWait).error)).toContain("Expected");
+
+      const unknownTypeWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send(JSON.stringify({ type: "bogus", doc: "welcome" }));
+      expect(String((await unknownTypeWait).error)).toContain("Unknown message");
+
+      const nonPatchWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send(
+        JSON.stringify({ type: "patch", doc: "welcome", patch: { op: "replace" } }),
+      );
+      expect(String((await nonPatchWait).error)).toContain("RFC 6902");
+
+      const errWait = nextMessage(tabA, (m) => m.type === "error");
+      tabA.send(
+        JSON.stringify({
+          type: "patch",
+          doc: "welcome",
+          patch: [{ op: "replace", path: "/missing", value: 1 }],
+        }),
+      );
+      expect(String((await errWait).error)).toContain("/missing");
+    } finally {
+      tabA.close();
+      tabB.close();
+    }
+  });
+
+  test("createDomSyncClient multiplexes multiple elements and docs over exactly 1 WebSocket", async () => {
+    const wsUrl = new URL("/ws", devServer.url);
+    wsUrl.protocol = "ws:";
+
+    const titleEl = new FakeElement("title");
+    titleEl.setAttribute("data-doc", "welcome");
+    titleEl.setAttribute("data-field", "greeting");
+
+    const greetingEl = new FakeElement("hello-greeting");
+    greetingEl.setAttribute("data-doc", "welcome");
+
+    const cardEl = new FakeElement("checklist-card");
+    cardEl.setAttribute("data-doc", "checklist");
+    cardEl.setAttribute("data-item-tag", "checklist-item");
+
+    const summaryEl = new FakeElement("summary-bar");
+    summaryEl.setAttribute("data-doc", "summary");
+
+    const errors: Array<{ message: string; doc?: string }> = [];
+
+    let resolveAdded!: () => void;
+    const addedPromise = new Promise<void>((r) => {
+      resolveAdded = r;
+    });
+    let resolveSummaryUpdated!: () => void;
+    const summaryUpdatedPromise = new Promise<void>((r) => {
+      resolveSummaryUpdated = r;
+    });
+    let resolveErr!: () => void;
+    const errPromise = new Promise<void>((r) => {
+      resolveErr = r;
+    });
+
+    cardEl.addEventListener("doc-patched", (event) => {
+      const detail = (event as CustomEvent<DocPatchedEventDetail>).detail;
+      if (!detail.isSnapshot && cardEl.children.length === 3) {
+        resolveAdded();
+      }
+    });
+
+    summaryEl.addEventListener("doc-patched", (event) => {
+      const detail = (event as CustomEvent<DocPatchedEventDetail>).detail;
+      if (!detail.isSnapshot && summaryEl.getAttribute("total") === "3") {
+        resolveSummaryUpdated();
+      }
+    });
+
+    const client = createDomSyncClient(wsUrl.toString(), (message, doc) => {
+      errors.push({ message, doc });
+      resolveErr();
+    });
+
+    try {
+      client.attach(titleEl, "welcome");
+      client.attach(greetingEl, "welcome");
+      client.attach(cardEl, "checklist");
+      client.attach(summaryEl, "summary");
+
+      // Dispatch a queued doc-patch event on checklist before socket opens
+      cardEl.dispatchEvent(
+        new CustomEvent<DocPatchEventDetail>("doc-patch", {
+          detail: {
+            patch: [
+              {
+                op: "add",
+                path: "/items/-",
+                value: { id: "3", text: "From multiplexed DOM sync", done: false },
+              },
+            ],
+          },
+        }),
+      );
+
+      await Promise.all([addedPromise, summaryUpdatedPromise]);
+
+      // Exactly 1 WebSocket handles all 4 elements across welcome, checklist, and summary!
+      expect(devServer.pendingWebSockets).toBe(1);
+      expect(titleEl.textContent).toBe("Hello from JSON!");
+      expect(greetingEl.getAttribute("greeting")).toBe("Hello from JSON!");
+      expect(cardEl.children.length).toBe(3);
+      expect(cardEl.children[2]!.getAttribute("text")).toBe(
+        "From multiplexed DOM sync",
+      );
+      expect(summaryEl.getAttribute("total")).toBe("3");
+      expect(summaryEl.hasAttribute("all-done")).toBe(false);
+
+      // Re-attaching a second element dynamically hydrates it immediately on the same socket
+      const extraTitle = new FakeElement("span");
+      extraTitle.setAttribute("data-field", "greeting");
+      const extraHydrated = new Promise<void>((r) => {
+        extraTitle.addEventListener("doc-patched", () => r(), { once: true });
+      });
+      client.attach(extraTitle, "welcome");
+      await extraHydrated;
+      expect(extraTitle.textContent).toBe("Hello from JSON!");
+      expect(devServer.pendingWebSockets).toBe(1);
+
+      // Errors on read-only view report doc + error without killing the socket
+      client.sendPatch("summary", [{ op: "replace", path: "/done", value: 9 }]);
+      await errPromise;
+      expect(errors[0]?.doc).toBe("summary");
+      expect(errors[0]?.message).toContain("read-only derived view");
+
+      client.detach(extraTitle);
+      client.detach(titleEl);
+      client.detach(greetingEl);
+    } finally {
+      client.close();
+    }
+  });
+
+  test("exposes generic MCP server at /mcp covering documents, views, errors, and stdio bridge", async () => {
+    expect((await fetch(new URL("/mcp", devServer.url))).status).toBe(405);
+    expect(
+      (await fetch(new URL("/mcp", devServer.url), { method: "DELETE" })).status,
+    ).toBe(204);
+    const badParse = await fetch(new URL("/mcp", devServer.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad",
+    });
+    expect(badParse.status).toBe(400);
+
+    const init = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1.0.0" },
+      },
+    });
+    expect(init.status).toBe(200);
+    expect(
+      (init.json?.result as { serverInfo?: { name: string } })?.serverInfo?.name,
+    ).toBe("hello-mcp");
+
+    expect(
+      (
+        await mcpPost(devServer.url, {
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        })
+      ).status,
+    ).toBe(202);
+
+    expect(
+      (await mcpPost(devServer.url, { jsonrpc: "2.0", id: 2, method: "ping" }))
+        .json?.result,
+    ).toEqual({});
+
+    expect(
+      (await mcpPost(devServer.url, "not-an-object")).json?.error,
+    ).toBeDefined();
+    expect(
+      (await mcpPost(devServer.url, { jsonrpc: "1.0", id: 3 })).json?.error,
+    ).toBeDefined();
+    expect(
+      (
+        await mcpPost(devServer.url, {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "unknown/method",
+        })
+      ).json?.error,
+    ).toBeDefined();
+
+    const toolsRes = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/list",
+    });
+    const tools = (toolsRes.json?.result as { tools: { name: string }[] }).tools;
+    expect(tools.map((t) => t.name)).toEqual([
+      "list_documents",
+      "get_document",
+      "create_document",
+      "patch_document",
+    ]);
+
+    const listCall = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "list_documents", arguments: {} },
+    });
+    const listed = JSON.parse(
+      (listCall.json?.result as { content: { text: string }[] }).content[0]!.text,
+    ) as {
+      documents: Array<{
+        name: string;
+        kind: string;
+        readOnly: boolean;
+        deps?: string[];
+      }>;
+    };
+    expect(listed.documents.find((d) => d.name === "summary")).toEqual({
+      name: "summary",
+      kind: "view",
+      readOnly: true,
+      deps: ["welcome", "checklist"],
+    });
+    expect(listed.documents.find((d) => d.name === "workspace")?.kind).toBe(
+      "document",
+    );
+
+    const createCall = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 61,
+      method: "tools/call",
+      params: {
+        name: "create_document",
+        arguments: { doc: "notes", data: { heading: "Scratchpad" } },
+      },
+    });
+    expect(
+      (createCall.json?.result as { content: { text: string }[] }).content[0]!
+        .text,
+    ).toContain("Scratchpad");
+
+    const badCreate = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 62,
+      method: "tools/call",
+      params: { name: "create_document", arguments: {} },
+    });
+    expect((badCreate.json?.result as { isError?: boolean }).isError).toBe(true);
+
+    const missingDocGet = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 63,
+      method: "tools/call",
+      params: { name: "get_document", arguments: {} },
+    });
+    expect((missingDocGet.json?.result as { isError?: boolean }).isError).toBe(
+      true,
+    );
+
+    const getView = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "get_document", arguments: { doc: "summary" } },
+    });
+    expect(
+      JSON.parse(
+        (getView.json?.result as { content: { text: string }[] }).content[0]!.text,
+      ).total,
+    ).toBe(3);
+
+    const patchViewErr = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 71,
+      method: "tools/call",
+      params: {
+        name: "patch_document",
+        arguments: {
+          doc: "summary",
+          patch: [{ op: "replace", path: "/done", value: 99 }],
+        },
+      },
+    });
+    expect((patchViewErr.json?.result as { isError?: boolean }).isError).toBe(
+      true,
+    );
+
+    expect(
+      (
+        await mcpPost(devServer.url, {
+          jsonrpc: "2.0",
+          id: 8,
+          method: "tools/call",
+          params: {},
+        })
+      ).json?.error,
+    ).toBeDefined();
+
+    const unknownTool = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "nope" },
+    });
+    expect((unknownTool.json?.result as { isError?: boolean }).isError).toBe(
+      true,
+    );
+
+    const missingPatchDoc = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "patch_document", arguments: { patch: [] } },
+    });
+    expect((missingPatchDoc.json?.result as { isError?: boolean }).isError).toBe(
+      true,
+    );
+
+    const invalidPatchTool = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: {
+        name: "patch_document",
+        arguments: { doc: "welcome", patch: "bad" },
+      },
+    });
+    expect(
+      (invalidPatchTool.json?.result as { isError?: boolean }).isError,
+    ).toBe(true);
+
+    const badResource = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "resources/read",
+      params: { uri: "http://invalid" },
+    });
+    expect(badResource.json?.error).toBeDefined();
+
+    const missingResource = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "resources/read",
+      params: { uri: "doc://missing" },
+    });
+    expect(missingResource.json?.error).toBeDefined();
+
+    const resourcesRes = await mcpPost(devServer.url, {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "resources/list",
+    });
+    const resources = (
+      resourcesRes.json?.result as { resources: { uri: string }[] }
+    ).resources;
+    expect(resources.map((r) => r.uri)).toContain("doc://welcome");
+    expect(resources.map((r) => r.uri)).toContain("doc://checklist");
+    expect(resources.map((r) => r.uri)).toContain("doc://workspace");
+    expect(resources.map((r) => r.uri)).toContain("doc://summary");
+    expect(resources.map((r) => r.uri)).toContain("doc://notes");
+
+    // Live multiplexed WebSocket broadcasts from MCP patch_document
+    const ws = await openSocket(devServer.url);
+    try {
+      const snapCheck = nextMessage(ws, (m) => m.doc === "checklist");
+      const snapSummary = nextMessage(ws, (m) => m.doc === "summary");
+      ws.send(JSON.stringify({ type: "subscribe", doc: "checklist" }));
+      ws.send(JSON.stringify({ type: "subscribe", doc: "summary" }));
+      await Promise.all([snapCheck, snapSummary]);
+
+      const checklistBroadcast = nextMessage(ws, (m) => m.doc === "checklist");
+      const summaryBroadcast = nextMessage(ws, (m) => m.doc === "summary");
+      await mcpPost(devServer.url, {
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "checklist",
+            patch: [
+              {
+                op: "add",
+                path: "/items/-",
+                value: { id: "4", text: "Added via MCP", done: true },
+              },
+            ],
+          },
+        },
+      });
+      expect((await checklistBroadcast).patch).toEqual([
+        {
+          op: "add",
+          path: "/items/-",
+          value: { id: "4", text: "Added via MCP", done: true },
+        },
+      ]);
+      expect((await summaryBroadcast).patch).toEqual([
+        { op: "replace", path: "/done", value: 3 },
+        { op: "replace", path: "/total", value: 4 },
+      ]);
+
+      const readRes = await mcpPost(devServer.url, {
+        jsonrpc: "2.0",
+        id: 16,
+        method: "resources/read",
+        params: { uri: "doc://summary" },
+      });
+      const contents = (
+        readRes.json?.result as { contents: { text: string }[] }
+      ).contents;
+      const summary = JSON.parse(contents[0]!.text) as {
+        done: number;
+        total: number;
+      };
+      expect(summary.done).toBe(3);
+      expect(summary.total).toBe(4);
+    } finally {
+      ws.close();
+    }
+
+    // Stdio bridge happy path + connection failure path
+    const encoder = new TextEncoder();
+    const stdioOut: string[] = [];
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n` +
+              `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    await runStdioBridge({
+      endpoint: new URL("/mcp", devServer.url).toString(),
+      input,
+      write: (chunk) => stdioOut.push(chunk),
+    });
+    expect(stdioOut.length).toBe(1);
+    expect(JSON.parse(stdioOut[0]!).result).toEqual({});
+
+    const errOut: string[] = [];
+    const failInput = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" })}\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    await runStdioBridge({
+      endpoint: "http://127.0.0.1:1/mcp",
+      input: failInput,
+      write: (chunk) => errOut.push(chunk),
+    });
+    expect(JSON.parse(errOut[0]!).error.code).toBe(-32000);
+  });
+
+  test("production mode serves minified page and assets", async () => {
+    const res = await fetch(prodServer.url);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    expect(html).not.toContain("data-bun-dev-server-script");
+
+    const jsMatch = html.match(/src="([^"]+\.js)"/);
+    expect(jsMatch?.[1]).toBeDefined();
+
+    const jsRes = await fetch(new URL(jsMatch![1]!, prodServer.url));
+    expect(jsRes.status).toBe(200);
+    const jsBody = await jsRes.text();
+    expect(jsBody.length).toBeGreaterThan(0);
+  });
+});

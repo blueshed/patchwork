@@ -1,0 +1,31 @@
+{
+  "title": "Live Checklist",
+  "icon": "check",
+  "items": [
+    {
+      "id": "1",
+      "text": "Serve HTML with Bun",
+      "done": true
+    },
+    {
+      "id": "2",
+      "text": "Sync state with RFC 6902 JSON Patch",
+      "done": true
+    },
+    {
+      "id": "3",
+      "text": "Control live UI via MCP",
+      "done": false
+    },
+    {
+      "id": "04538af6-4276-4a3a-809a-45d8148e2db3",
+      "text": "Another wow",
+      "done": true
+    },
+    {
+      "id": "6a78cef1-d283-45cc-ad65-41f1021bb948",
+      "text": "ws rewrite",
+      "done": false
+    }
+  ]
+}

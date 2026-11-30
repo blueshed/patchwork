@@ -1,0 +1,7 @@
+{
+  "greeting": "Hello from MCP!",
+  "status": "Updated live via /mcp JSON Patch.",
+  "icon": "sparkles",
+  "buttonLabel": "Show Toast",
+  "toastCount": 9
+}
