@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import index from "./client/index.html";
 import {
+  isSafeAttrName,
   parseDocRef,
   resolveItemTag,
   toKebabCase,
@@ -34,6 +35,7 @@ function escapeHtmlAttr(value: string): string {
 function formatHtmlAttr(key: string, value: unknown): string {
   if (key === "tag") return "";
   const attr = toKebabCase(key);
+  if (!isSafeAttrName(attr)) return "";
   if (value === true) return ` ${attr}`;
   if (typeof value === "string" || typeof value === "number") {
     return ` ${attr}="${escapeHtmlAttr(String(value))}"`;
@@ -44,6 +46,7 @@ function formatHtmlAttr(key: string, value: unknown): string {
 function renderDocContent(
   doc: Record<string, unknown>,
   docs: Record<string, unknown>,
+  getRev: (docName: string) => number,
   getAttr: (name: string) => string | null,
   visited: Set<string>,
 ): {
@@ -60,14 +63,18 @@ function renderDocContent(
       hasArrays = true;
       for (const item of value) {
         const tag = resolveItemTag({ getAttribute: getAttr }, key, item);
-        childrenHtml += renderSlotItemHtml(tag, key, item, docs, visited);
+        childrenHtml += renderSlotItemHtml(tag, key, item, docs, getRev, visited);
       }
-    } else if (value === true) {
-      attrs.push([toKebabCase(key), ""]);
-    } else if (value === false || value === null) {
-      attrs.push([toKebabCase(key), null]);
-    } else if (typeof value === "string" || typeof value === "number") {
-      attrs.push([toKebabCase(key), String(value)]);
+    } else {
+      const attr = toKebabCase(key);
+      if (!isSafeAttrName(attr)) continue;
+      if (value === true) {
+        attrs.push([attr, ""]);
+      } else if (value === false || value === null) {
+        attrs.push([attr, null]);
+      } else if (typeof value === "string" || typeof value === "number") {
+        attrs.push([attr, String(value)]);
+      }
     }
   }
 
@@ -79,6 +86,7 @@ function renderSlotItemHtml(
   slotName: string,
   item: unknown,
   docs: Record<string, unknown>,
+  getRev: (docName: string) => number,
   visited: Set<string>,
 ): string {
   let attrs = ` slot="${escapeHtmlAttr(slotName)}"`;
@@ -93,6 +101,7 @@ function renderSlotItemHtml(
         const attrName = toKebabCase(key);
         if (
           attrName.startsWith("data-") &&
+          isSafeAttrName(attrName) &&
           (typeof value === "string" || typeof value === "number")
         ) {
           ownAttrs.set(attrName, String(value));
@@ -102,11 +111,16 @@ function renderSlotItemHtml(
 
       const targetDoc = docs[linkedDoc];
       if (!visited.has(linkedDoc) && isRecord(targetDoc)) {
+        const rev = getRev(linkedDoc);
+        if (rev > 0) {
+          attrs += ` data-rev="${rev}"`;
+        }
         const nextVisited = new Set(visited);
         nextVisited.add(linkedDoc);
         const nested = renderDocContent(
           targetDoc,
           docs,
+          getRev,
           (name) => ownAttrs.get(name) ?? null,
           nextVisited,
         );
@@ -136,6 +150,7 @@ function renderSlotItemHtml(
 function renderDocumentsHtml(
   res: Response,
   docs: Record<string, unknown>,
+  getRev: (docName: string) => number,
 ): Response {
   const rewritten = new HTMLRewriter()
     .on("[data-doc]", {
@@ -144,6 +159,11 @@ function renderDocumentsHtml(
         if (!docName) return;
         const doc = docs[docName];
         if (!isRecord(doc)) return;
+
+        const rev = getRev(docName);
+        if (rev > 0) {
+          el.setAttribute("data-rev", String(rev));
+        }
 
         const boundField = el.getAttribute("data-field");
         if (boundField) {
@@ -157,6 +177,7 @@ function renderDocumentsHtml(
         const rendered = renderDocContent(
           doc,
           docs,
+          getRev,
           (name) => el.getAttribute(name),
           new Set([docName]),
         );
@@ -204,7 +225,9 @@ export function createServer(options: ServerOptions = {}) {
           fetch(new URL("/_shell", srv.url)),
           store.getAll(),
         ]);
-        return renderDocumentsHtml(shellRes, docs);
+        return renderDocumentsHtml(shellRes, docs, (name) =>
+          store.getRevision(name),
+        );
       },
       "/mcp": {
         POST: async (req) => {
@@ -275,11 +298,16 @@ export function createServer(options: ServerOptions = {}) {
           case "subscribe": {
             try {
               const current = await store.get(doc);
+              const currentRev = store.getRevision(doc);
               ws.subscribe(topicFor(doc));
+              if (typeof parsed.rev === "number" && parsed.rev === currentRev) {
+                return;
+              }
               ws.send(
                 JSON.stringify({
                   type: "patch",
                   doc,
+                  rev: currentRev,
                   patch: [{ op: "replace", path: "", value: current }],
                 }),
               );
@@ -345,10 +373,10 @@ export function createServer(options: ServerOptions = {}) {
     },
   });
 
-  store.subscribe((doc, patch) => {
+  store.subscribe((doc, patch, _value, rev) => {
     server.publish(
       topicFor(doc),
-      JSON.stringify({ type: "patch", doc, patch }),
+      JSON.stringify({ type: "patch", doc, rev, patch }),
     );
   });
 

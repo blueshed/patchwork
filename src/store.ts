@@ -25,12 +25,14 @@ export type ChangeListener = (
   doc: string,
   patch: JsonPatchOperation[],
   value: unknown,
+  rev: number,
 ) => void;
 
 export class JsonDocumentStore {
   private readonly dataDir: string;
   private readonly cache = new Map<string, unknown>();
   private readonly viewCache = new Map<string, unknown>();
+  private readonly revisions = new Map<string, number>();
   private readonly views = new Map<string, ViewDefinition>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly listeners = new Set<ChangeListener>();
@@ -53,6 +55,23 @@ export class JsonDocumentStore {
     return join(this.dataDir, `${name}.json`);
   }
 
+  private ensureRevision(name: string): number {
+    const existing = this.revisions.get(name);
+    if (existing !== undefined) return existing;
+    this.revisions.set(name, 1);
+    return 1;
+  }
+
+  private bumpRevision(name: string): number {
+    const next = (this.revisions.get(name) ?? 1) + 1;
+    this.revisions.set(name, next);
+    return next;
+  }
+
+  getRevision(name: string): number {
+    return this.revisions.get(name) ?? 0;
+  }
+
   subscribe(listener: ChangeListener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -64,9 +83,10 @@ export class JsonDocumentStore {
     doc: string,
     patch: JsonPatchOperation[],
     value: unknown,
+    rev: number,
   ): void {
     for (const listener of this.listeners) {
-      listener(doc, patch, value);
+      listener(doc, patch, value, rev);
     }
   }
 
@@ -82,7 +102,6 @@ export class JsonDocumentStore {
       }
     }
 
-    // Check transitive cycles via DFS
     const visitsTarget = (current: string, seen: Set<string>): boolean => {
       if (current === view.name) return true;
       if (seen.has(current)) return false;
@@ -163,6 +182,7 @@ export class JsonDocumentStore {
     );
     const computed = structuredClone(view.compute(Object.fromEntries(depEntries)));
     this.viewCache.set(name, structuredClone(computed));
+    this.ensureRevision(name);
     return computed;
   }
 
@@ -187,6 +207,7 @@ export class JsonDocumentStore {
 
     const data = (await file.json()) as T;
     this.cache.set(name, structuredClone(data));
+    this.ensureRevision(name);
     return data;
   }
 
@@ -202,7 +223,6 @@ export class JsonDocumentStore {
     };
     collect(changedDoc);
 
-    // Topological sort of affected views
     const ordered: string[] = [];
     const visited = new Set<string>();
     const visit = (name: string) => {
@@ -237,7 +257,8 @@ export class JsonDocumentStore {
         ? diffJson(prev, next)
         : [{ op: "replace", path: "", value: structuredClone(next) }];
       if (patch.length > 0) {
-        this.emit(viewName, patch, next);
+        const rev = this.bumpRevision(viewName);
+        this.emit(viewName, patch, next, rev);
       }
     }
   }
@@ -254,6 +275,7 @@ export class JsonDocumentStore {
     const copy = structuredClone(data);
     await Bun.write(filePath, `${JSON.stringify(copy, null, 2)}\n`);
     this.cache.set(name, structuredClone(copy));
+    this.ensureRevision(name);
     await this.recomputeDependents(name);
     return copy;
   }
@@ -271,7 +293,6 @@ export class JsonDocumentStore {
     const next = previous
       .catch(() => undefined)
       .then(async () => {
-        // Warm dependent views before mutating so we can compute minimal diffs
         for (const viewName of this.dependentViewsInOrder(name)) {
           if (!this.viewCache.has(viewName)) {
             try {
@@ -287,7 +308,8 @@ export class JsonDocumentStore {
         const filePath = this.getFilePath(name);
         await Bun.write(filePath, `${JSON.stringify(updated, null, 2)}\n`);
         this.cache.set(name, structuredClone(updated));
-        this.emit(name, operations, updated);
+        const rev = this.bumpRevision(name);
+        this.emit(name, operations, updated, rev);
         await this.recomputeDependents(name);
         return updated;
       });

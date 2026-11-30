@@ -57,9 +57,9 @@ data/*.json + src/views.ts (derived views)
 Client → Server:
 
 ```json
-{ "type": "subscribe", "doc": "checklist" }
+{ "type": "subscribe", "doc": "checklist", "rev": 1 }
 { "type": "unsubscribe", "doc": "checklist" }
-{ "type": "patch", "doc": "checklist", "patch": [{ "op": "replace", "path": "/items/0/done", "value": true }] }
+{ "type": "patch", "doc": "checklist", "rev": 2, "patch": [{ "op": "replace", "path": "/items/0/done", "value": true }] }
 ```
 
 Server → Client:

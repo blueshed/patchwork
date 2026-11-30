@@ -28,7 +28,7 @@ export interface StdioBridgeOptions {
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
   name: "hello-mcp",
-  version: "0.7.2",
+  version: "0.7.3",
 };
 
 const TOOLS = [

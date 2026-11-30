@@ -31,6 +31,13 @@ export interface DomSyncClient {
   close(): void;
 }
 
+function readRev(el: SyncTarget): number | undefined {
+  const raw = el.getAttribute("data-rev");
+  if (raw === null) return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 export function createDomSyncClient(
   url: string,
   onError?: (message: string, doc?: string) => void,
@@ -49,6 +56,30 @@ export function createDomSyncClient(
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(message));
     }
+  };
+
+  const commonRevFor = (doc: string): number | undefined => {
+    const targets = elementsByDoc.get(doc);
+    if (!targets || targets.size === 0) return undefined;
+    let shared: number | undefined;
+    for (const el of targets) {
+      const rev = readRev(el);
+      if (rev === undefined) return undefined;
+      if (shared === undefined) {
+        shared = rev;
+      } else if (shared !== rev) {
+        return undefined;
+      }
+    }
+    return shared;
+  };
+
+  const sendSubscribe = (doc: string, rev?: number) => {
+    sendJson(
+      rev !== undefined
+        ? { type: "subscribe", doc, rev }
+        : { type: "subscribe", doc },
+    );
   };
 
   const sendPatch = (doc: string, patch: JsonPatchOperation[]) => {
@@ -103,7 +134,7 @@ export function createDomSyncClient(
     patchListeners.set(element, onPatch);
     element.addEventListener("doc-patch", onPatch);
 
-    sendJson({ type: "subscribe", doc });
+    sendSubscribe(doc, readRev(element));
   };
 
   const connect = () => {
@@ -114,7 +145,14 @@ export function createDomSyncClient(
     ws.addEventListener("open", () => {
       for (const doc of elementsByDoc.keys()) {
         if (ws.readyState !== WebSocket.OPEN) break;
-        ws.send(JSON.stringify({ type: "subscribe", doc }));
+        const rev = commonRevFor(doc);
+        ws.send(
+          JSON.stringify(
+            rev !== undefined
+              ? { type: "subscribe", doc, rev }
+              : { type: "subscribe", doc },
+          ),
+        );
       }
       while (pendingPatches.length > 0 && ws.readyState === WebSocket.OPEN) {
         const next = pendingPatches.shift();
@@ -144,12 +182,17 @@ export function createDomSyncClient(
             payload.patch.length === 1 &&
             payload.patch[0]?.op === "replace" &&
             payload.patch[0]?.path === "";
+          const rev =
+            typeof payload.rev === "number" ? String(payload.rev) : null;
 
           for (const el of [...targets]) {
             applyPatchToElement(
               el as unknown as DomElementLike,
               payload.patch,
             );
+            if (rev !== null) {
+              el.setAttribute("data-rev", rev);
+            }
             el.dispatchEvent(
               new CustomEvent<DocPatchedEventDetail>("doc-patched", {
                 bubbles: false,

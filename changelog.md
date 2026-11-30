@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.3] - 2026-11-30
+
+### Fixed
+- Eliminated redundant initial JSON snapshots over `/ws` after SSR by tracking monotonic document/view revisions (`data-rev`) in `src/store.ts`, `src/server.ts`, and `src/client/dom-sync.ts` — matching revisions subscribe silently and only receive live deltas.
+- Hardened dynamic element/attribute rendering in `src/client/dom-patch.ts` and `src/server.ts` (`isSafeAttrName` blocking inline `on*` event handlers and `srcdoc`, and `resolveItemTag` restricting tags to custom elements or `div`/`span`/`li`).
+
 ## [0.7.2] - 2026-11-30
 
 ### Changed

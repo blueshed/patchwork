@@ -6,6 +6,7 @@ import { getIconLibrary } from "@awesome.me/webawesome/dist/components/icon/libr
 import { Home } from "lucide";
 import {
   applyPatchToElement,
+  isSafeAttrName,
   parseDocRef,
   resolveItemTag,
   setJsonAttribute,
@@ -295,6 +296,18 @@ describe("dom-patch", () => {
       "checklist-card",
     );
     expect(resolveItemTag(el, "cards", { tag: "bad tag!" })).toBe("div");
+    expect(resolveItemTag(el, "cards", { tag: "script" })).toBe("div");
+    expect(resolveItemTag(el, "cards", { tag: "iframe" })).toBe("div");
+    expect(resolveItemTag(el, "cards", { tag: "img" })).toBe("div");
+    expect(resolveItemTag(el, "cards", { tag: "span" })).toBe("span");
+    expect(isSafeAttrName("onclick")).toBe(false);
+    expect(isSafeAttrName("onerror")).toBe(false);
+    expect(isSafeAttrName("srcdoc")).toBe(false);
+    expect(isSafeAttrName("online")).toBe(true);
+    setJsonAttribute(el, "onclick", "alert(1)");
+    setJsonAttribute(el, "onerror", "alert(1)");
+    expect(el.hasAttribute("onclick")).toBe(false);
+    expect(el.hasAttribute("onerror")).toBe(false);
 
     setJsonAttribute(el, "toastCount", 7);
     setJsonAttribute(el, "active", true);
@@ -691,17 +704,17 @@ describe("server", async () => {
 
     const html = await res.text();
     expect(html).toContain(
-      '<title data-doc="welcome" data-field="greeting">Hello from JSON!</title>',
+      '<title data-doc="welcome" data-field="greeting" data-rev="1">Hello from JSON!</title>',
     );
-    expect(html).toContain('<main data-doc="workspace">');
+    expect(html).toContain('<main data-doc="workspace" data-rev="1">');
     expect(html).toContain(
-      '<hello-greeting slot="cards" data-doc="welcome" greeting="Hello from JSON!"',
-    );
-    expect(html).toContain(
-      '<summary-bar slot="cards" data-doc="summary" title="Hello from JSON!" done="1" total="2" remaining="1" toast-count="3"></summary-bar>',
+      '<hello-greeting slot="cards" data-doc="welcome" data-rev="1" greeting="Hello from JSON!"',
     );
     expect(html).toContain(
-      '<checklist-card slot="cards" data-doc="checklist" data-item-tag="checklist-item" title="Test Checklist" icon="check">',
+      '<summary-bar slot="cards" data-doc="summary" data-rev="1" title="Hello from JSON!" done="1" total="2" remaining="1" toast-count="3"></summary-bar>',
+    );
+    expect(html).toContain(
+      '<checklist-card slot="cards" data-doc="checklist" data-item-tag="checklist-item" data-rev="1" title="Test Checklist" icon="check">',
     );
     expect(html).toContain(
       '<checklist-item slot="items" id="1" text="First item"></checklist-item>',
@@ -751,21 +764,19 @@ describe("server", async () => {
       expect(missingErr.doc).toBe("missing-doc");
       expect(String(missingErr.error)).toContain("not found");
 
-      // Subscribe tabA to welcome, checklist, summary; tabB to welcome
+      // Subscribe tabA without rev (gets snapshots); tabB WITH matching SSR rev=1 (gets ZERO snapshot!)
       const snapWelcomeA = nextMessage(tabA, (m) => m.doc === "welcome");
       const snapChecklistA = nextMessage(tabA, (m) => m.doc === "checklist");
       const snapSummaryA = nextMessage(tabA, (m) => m.doc === "summary");
-      const snapWelcomeB = nextMessage(tabB, (m) => m.doc === "welcome");
 
       tabA.send(JSON.stringify({ type: "subscribe", doc: "welcome" }));
       tabA.send(JSON.stringify({ type: "subscribe", doc: "checklist" }));
       tabA.send(JSON.stringify({ type: "subscribe", doc: "summary" }));
-      tabB.send(JSON.stringify({ type: "subscribe", doc: "welcome" }));
+      tabB.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 1 }));
 
-      expect((await snapWelcomeA).patch).toEqual([
-        { op: "replace", path: "", value: initialWelcome },
-      ]);
-      expect((await snapWelcomeB).patch).toEqual([
+      const welcomeSnapMsg = await snapWelcomeA;
+      expect(welcomeSnapMsg.rev).toBe(1);
+      expect(welcomeSnapMsg.patch).toEqual([
         { op: "replace", path: "", value: initialWelcome },
       ]);
       expect((await snapChecklistA).patch).toEqual([
@@ -797,8 +808,13 @@ describe("server", async () => {
         JSON.stringify({ type: "patch", doc: "welcome", patch: toastPatch }),
       );
 
-      expect((await waitA).patch).toEqual(toastPatch);
-      expect((await waitB).patch).toEqual(toastPatch);
+      // tabB skipped the initial snapshot and its very first message is the live delta patch (rev 2)!
+      const msgA = await waitA;
+      const msgB = await waitB;
+      expect(msgA.rev).toBe(2);
+      expect(msgA.patch).toEqual(toastPatch);
+      expect(msgB.rev).toBe(2);
+      expect(msgB.patch).toEqual(toastPatch);
       expect((await waitSummaryToast).patch).toEqual([
         { op: "replace", path: "/toastCount", value: 4 },
       ]);
@@ -839,7 +855,7 @@ describe("server", async () => {
       const refreshedHtml = await (await fetch(devServer.url)).text();
       expect(refreshedHtml).toContain('toast-count="4"');
       expect(refreshedHtml).toContain(
-        '<summary-bar slot="cards" data-doc="summary" title="Hello from JSON!" done="2" total="2" remaining="0" all-done toast-count="4"></summary-bar>',
+        '<summary-bar slot="cards" data-doc="summary" data-rev="3" title="Hello from JSON!" done="2" total="2" remaining="0" all-done toast-count="4"></summary-bar>',
       );
 
       // Protocol error frames: invalid JSON, invalid envelope, unknown type, bad patch, failing patch
@@ -880,12 +896,24 @@ describe("server", async () => {
     const wsUrl = new URL("/ws", devServer.url);
     wsUrl.protocol = "ws:";
 
+    // Simulate SSR-rendered welcome elements already at rev=2 (should receive ZERO initial snapshot!)
     const titleEl = new FakeElement("title");
     titleEl.setAttribute("data-doc", "welcome");
     titleEl.setAttribute("data-field", "greeting");
+    titleEl.setAttribute("data-rev", "2");
+    titleEl.textContent = "Hello from JSON!";
 
     const greetingEl = new FakeElement("hello-greeting");
     greetingEl.setAttribute("data-doc", "welcome");
+    greetingEl.setAttribute("data-rev", "2");
+    greetingEl.setAttribute("greeting", "Hello from JSON!");
+
+    let welcomeSnapshots = 0;
+    greetingEl.addEventListener("doc-patched", (event) => {
+      if ((event as CustomEvent<DocPatchedEventDetail>).detail.isSnapshot) {
+        welcomeSnapshots++;
+      }
+    });
 
     const cardEl = new FakeElement("checklist-card");
     cardEl.setAttribute("data-doc", "checklist");
@@ -951,10 +979,13 @@ describe("server", async () => {
 
       await Promise.all([addedPromise, summaryUpdatedPromise]);
 
-      // Exactly 1 WebSocket handles all 4 elements across welcome, checklist, and summary!
+      // Exactly 1 WebSocket handles all 4 elements, and SSR-hydrated welcome received ZERO redundant snapshots!
       expect(devServer.pendingWebSockets).toBe(1);
+      expect(welcomeSnapshots).toBe(0);
       expect(titleEl.textContent).toBe("Hello from JSON!");
       expect(greetingEl.getAttribute("greeting")).toBe("Hello from JSON!");
+      expect(cardEl.getAttribute("data-rev")).toBe("3");
+      expect(summaryEl.getAttribute("data-rev")).toBe("4");
       expect(cardEl.children.length).toBe(3);
       expect(cardEl.children[2]!.getAttribute("text")).toBe(
         "From multiplexed DOM sync",

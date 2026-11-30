@@ -6,7 +6,11 @@ import {
 } from "../json-patch.ts";
 
 const VALID_DOC_NAME = /^[a-z0-9_-]+$/i;
-const VALID_TAG_RE = /^[a-z][a-z0-9-]*$/i;
+const CUSTOM_ELEMENT_TAG_RE = /^[a-z][a-z0-9]*-[a-z0-9-]*$/i;
+const SAFE_BUILTIN_TAGS = new Set(["div", "span", "li"]);
+const VALID_ATTR_RE = /^[a-z][a-z0-9:-]*$/i;
+const UNSAFE_EVENT_ATTR_RE =
+  /^on(?:abort|animation|auxclick|before|blur|cancel|canplay|change|click|close|context|copy|cue|cut|dblclick|drag|drop|duration|emptied|ended|error|focus|form|gotpointer|hash|input|invalid|key|load|lostpointer|message|mouse|offline|online|page|paste|pause|play|pointer|popstate|progress|ratechange|reset|resize|scroll|security|seek|select|slot|stalled|storage|submit|suspend|timeupdate|toggle|touch|transition|unload|volume|waiting|wheel)/i;
 
 export interface DomElementLike {
   readonly tagName: string;
@@ -31,6 +35,13 @@ export function toKebabCase(key: string): string {
   return key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 }
 
+export function isSafeAttrName(name: string): boolean {
+  if (!VALID_ATTR_RE.test(name)) return false;
+  if (name.toLowerCase() === "srcdoc") return false;
+  if (UNSAFE_EVENT_ATTR_RE.test(name)) return false;
+  return true;
+}
+
 export function parseDocRef(value: unknown): string | null {
   if (typeof value !== "string" || !value.startsWith("doc://")) return null;
   const name = value.slice("doc://".length);
@@ -47,7 +58,10 @@ export function resolveItemTag(
     root.getAttribute(`data-${toKebabCase(slotName)}-tag`) ??
     root.getAttribute("data-item-tag") ??
     "div";
-  return VALID_TAG_RE.test(raw) ? raw.toLowerCase() : "div";
+  const lower = raw.toLowerCase();
+  return CUSTOM_ELEMENT_TAG_RE.test(lower) || SAFE_BUILTIN_TAGS.has(lower)
+    ? lower
+    : "div";
 }
 
 function isReservedAttribute(name: string): boolean {
@@ -73,6 +87,7 @@ export function setJsonAttribute(
     }
   }
   const attr = toKebabCase(key);
+  if (!isSafeAttrName(attr)) return;
   if (value === null || value === undefined || value === false) {
     el.removeAttribute(attr);
   } else if (value === true) {
@@ -116,8 +131,9 @@ function syncElementFields(
       typeof value === "number" ||
       typeof value === "boolean"
     ) {
-      const attr = key === "ref" && parseDocRef(value) ? "data-doc" : toKebabCase(key);
-      if (value !== false) {
+      const attr =
+        key === "ref" && parseDocRef(value) ? "data-doc" : toKebabCase(key);
+      if (isSafeAttrName(attr) && value !== false) {
         desiredAttrs.add(attr);
       }
       setJsonAttribute(el, key, value);
@@ -207,7 +223,9 @@ function readElementAsJson(el: DomElementLike): Record<string, unknown> {
   if (linkedDoc) {
     result.ref = `doc://${linkedDoc}`;
     for (const name of el.getAttributeNames()) {
-      if (name === "data-doc" || !name.startsWith("data-")) continue;
+      if (name === "data-doc" || name === "data-rev" || !name.startsWith("data-")) {
+        continue;
+      }
       const raw = el.getAttribute(name);
       if (raw !== null) result[name] = raw;
     }
@@ -239,7 +257,8 @@ function applySingleOp(
       isRecord(op.value)
     ) {
       const value = op.value[boundField];
-      root.textContent = value === null || value === undefined ? "" : String(value);
+      root.textContent =
+        value === null || value === undefined ? "" : String(value);
     } else if (segments.length === 1 && segments[0] === boundField) {
       if (op.op === "add" || op.op === "replace") {
         root.textContent =
@@ -344,6 +363,7 @@ function applySingleOp(
     } else if (op.op === "remove") {
       if (field === "ref") {
         target.removeAttribute("data-doc");
+        target.removeAttribute("data-rev");
       }
       target.removeAttribute(toKebabCase(field));
     }
