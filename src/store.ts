@@ -3,10 +3,9 @@ import { join } from "node:path";
 import {
   applyPatch,
   diffJson,
+  VALID_DOC_NAME,
   type JsonPatchOperation,
 } from "./json-patch.ts";
-
-const VALID_DOC_NAME = /^[a-z0-9_-]+$/i;
 
 export interface DocumentInfo {
   name: string;
@@ -143,8 +142,7 @@ export class JsonDocumentStore {
   }
 
   async listInfo(): Promise<DocumentInfo[]> {
-    const files = new Set(await this.listFiles());
-    const all = [...new Set([...files, ...this.views.keys()])].sort();
+    const all = await this.list();
     return all.map((name) => {
       const view = this.views.get(name);
       if (view) {

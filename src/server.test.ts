@@ -30,6 +30,14 @@ import {
   type JsonPatchOperation,
 } from "./json-patch.ts";
 import { runStdioBridge } from "./mcp.ts";
+import {
+  authorizeWrite,
+  deriveSealKey,
+  generateToken,
+  hashToken,
+  sealToken,
+  unsealToken,
+} from "./auth.ts";
 import { createServer } from "./server.ts";
 import { JsonDocumentStore } from "./store.ts";
 
@@ -104,11 +112,16 @@ class FakeElement extends EventTarget implements DomElementLike {
   }
 }
 
-function openSocket(baseUrl: URL): Promise<WebSocket> {
+function openSocket(baseUrl: URL, cookie?: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const url = new URL("/ws", baseUrl);
     url.protocol = "ws:";
-    const ws = new WebSocket(url.toString());
+    const ws = cookie
+      ? new (WebSocket as unknown as new (
+          u: string,
+          o: { headers: Record<string, string> },
+        ) => WebSocket)(url.toString(), { headers: { cookie } })
+      : new WebSocket(url.toString());
     ws.addEventListener("open", () => resolve(ws), { once: true });
     ws.addEventListener("error", () => reject(new Error("WebSocket error")), {
       once: true,
@@ -143,10 +156,14 @@ function nextMessage(
 async function mcpPost(
   baseUrl: URL,
   body: unknown,
+  cookieOrAuth?: { cookie?: string; token?: string },
 ): Promise<{ status: number; json: Record<string, unknown> | null }> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (cookieOrAuth?.cookie) headers.cookie = cookieOrAuth.cookie;
+  if (cookieOrAuth?.token) headers.authorization = `Bearer ${cookieOrAuth.token}`;
   const res = await fetch(new URL("/mcp", baseUrl), {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   const text = await res.text();
@@ -688,8 +705,30 @@ describe("server", async () => {
     `${JSON.stringify(initialWorkspace, null, 2)}\n`,
   );
 
-  const devServer = createServer({ port: 0, development: true, dataDir });
-  const prodServer = createServer({ port: 0, development: false, dataDir });
+  const ROOT_TOKEN = "test-root-token-bdfl";
+  const devServer = createServer({
+    port: 0,
+    development: true,
+    dataDir,
+    rootToken: ROOT_TOKEN,
+  });
+  const prodServer = createServer({
+    port: 0,
+    development: false,
+    dataDir,
+    rootToken: ROOT_TOKEN,
+  });
+
+  const signIn = async (baseUrl: URL, token = ROOT_TOKEN): Promise<string> => {
+    const res = await fetch(new URL(`/auth/${token}`, baseUrl), {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(302);
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    return setCookie.split(";")[0]!;
+  };
+
+  const bdflCookie = await signIn(devServer.url);
 
   afterAll(async () => {
     devServer.stop(true);
@@ -698,7 +737,7 @@ describe("server", async () => {
   });
 
   test("renders linked documents and derived views recursively into Light DOM SSR", async () => {
-    const res = await fetch(devServer.url);
+    const res = await fetch(devServer.url, { headers: { cookie: bdflCookie } });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
 
@@ -727,7 +766,7 @@ describe("server", async () => {
   });
 
   test("serves bundled CSS and JS assets", async () => {
-    const html = await (await fetch(devServer.url)).text();
+    const html = await (await fetch(devServer.url, { headers: { cookie: bdflCookie } })).text();
     const assetUrls = [...html.matchAll(/(?:href|src)="([^"]+)"/g)].map(
       (match) => match[1]!,
     );
@@ -746,13 +785,16 @@ describe("server", async () => {
   });
 
   test("returns 426 for non-WebSocket requests to /ws", async () => {
-    expect((await fetch(new URL("/ws", devServer.url))).status).toBe(426);
+    expect((await fetch(new URL("/ws", devServer.url))).status).toBe(401);
+    expect(
+      (await fetch(new URL("/ws", devServer.url), { headers: { cookie: bdflCookie } })).status,
+    ).toBe(426);
   });
 
   test("multiplexes subscriptions, broadcasts, derived view diffs, and errors over a single /ws socket per tab", async () => {
     const [tabA, tabB] = await Promise.all([
-      openSocket(devServer.url),
-      openSocket(devServer.url),
+      openSocket(devServer.url, bdflCookie),
+      openSocket(devServer.url, bdflCookie),
     ]);
 
     try {
@@ -852,7 +894,9 @@ describe("server", async () => {
       );
 
       // SSR immediately reflects both updated source docs and derived view
-      const refreshedHtml = await (await fetch(devServer.url)).text();
+      const refreshedHtml = await (
+        await fetch(devServer.url, { headers: { cookie: bdflCookie } })
+      ).text();
       expect(refreshedHtml).toContain('toast-count="4"');
       expect(refreshedHtml).toContain(
         '<summary-bar slot="cards" data-doc="summary" data-rev="3" title="Hello from JSON!" done="2" total="2" remaining="0" all-done toast-count="4"></summary-bar>',
@@ -951,9 +995,12 @@ describe("server", async () => {
       }
     });
 
-    const client = createDomSyncClient(wsUrl.toString(), (message, doc) => {
-      errors.push({ message, doc });
-      resolveErr();
+    const client = createDomSyncClient(wsUrl.toString(), {
+      headers: { cookie: bdflCookie },
+      onError(message, doc) {
+        errors.push({ message, doc });
+        resolveErr();
+      },
     });
 
     try {
@@ -1025,12 +1072,12 @@ describe("server", async () => {
     ).toBe(204);
     const badParse = await fetch(new URL("/mcp", devServer.url), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", cookie: bdflCookie },
       body: "{bad",
     });
     expect(badParse.status).toBe(400);
 
-    const init = await mcpPost(devServer.url, {
+    const init = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
@@ -1047,7 +1094,7 @@ describe("server", async () => {
 
     expect(
       (
-        await mcpPost(devServer.url, {
+        await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
           jsonrpc: "2.0",
           method: "notifications/initialized",
         })
@@ -1055,19 +1102,19 @@ describe("server", async () => {
     ).toBe(202);
 
     expect(
-      (await mcpPost(devServer.url, { jsonrpc: "2.0", id: 2, method: "ping" }))
+      (await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( { jsonrpc: "2.0", id: 2, method: "ping" }))
         .json?.result,
     ).toEqual({});
 
     expect(
-      (await mcpPost(devServer.url, "not-an-object")).json?.error,
+      (await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( "not-an-object")).json?.error,
     ).toBeDefined();
     expect(
-      (await mcpPost(devServer.url, { jsonrpc: "1.0", id: 3 })).json?.error,
+      (await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( { jsonrpc: "1.0", id: 3 })).json?.error,
     ).toBeDefined();
     expect(
       (
-        await mcpPost(devServer.url, {
+        await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
           jsonrpc: "2.0",
           id: 4,
           method: "unknown/method",
@@ -1075,7 +1122,7 @@ describe("server", async () => {
       ).json?.error,
     ).toBeDefined();
 
-    const toolsRes = await mcpPost(devServer.url, {
+    const toolsRes = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/list",
@@ -1088,7 +1135,7 @@ describe("server", async () => {
       "patch_document",
     ]);
 
-    const listCall = await mcpPost(devServer.url, {
+    const listCall = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",
@@ -1114,7 +1161,7 @@ describe("server", async () => {
       "document",
     );
 
-    const createCall = await mcpPost(devServer.url, {
+    const createCall = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 61,
       method: "tools/call",
@@ -1128,7 +1175,7 @@ describe("server", async () => {
         .text,
     ).toContain("Scratchpad");
 
-    const badCreate = await mcpPost(devServer.url, {
+    const badCreate = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 62,
       method: "tools/call",
@@ -1136,7 +1183,7 @@ describe("server", async () => {
     });
     expect((badCreate.json?.result as { isError?: boolean }).isError).toBe(true);
 
-    const missingDocGet = await mcpPost(devServer.url, {
+    const missingDocGet = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 63,
       method: "tools/call",
@@ -1146,7 +1193,7 @@ describe("server", async () => {
       true,
     );
 
-    const getView = await mcpPost(devServer.url, {
+    const getView = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 7,
       method: "tools/call",
@@ -1158,7 +1205,7 @@ describe("server", async () => {
       ).total,
     ).toBe(3);
 
-    const patchViewErr = await mcpPost(devServer.url, {
+    const patchViewErr = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 71,
       method: "tools/call",
@@ -1176,7 +1223,7 @@ describe("server", async () => {
 
     expect(
       (
-        await mcpPost(devServer.url, {
+        await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
           jsonrpc: "2.0",
           id: 8,
           method: "tools/call",
@@ -1185,7 +1232,7 @@ describe("server", async () => {
       ).json?.error,
     ).toBeDefined();
 
-    const unknownTool = await mcpPost(devServer.url, {
+    const unknownTool = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 9,
       method: "tools/call",
@@ -1195,7 +1242,7 @@ describe("server", async () => {
       true,
     );
 
-    const missingPatchDoc = await mcpPost(devServer.url, {
+    const missingPatchDoc = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
@@ -1205,7 +1252,7 @@ describe("server", async () => {
       true,
     );
 
-    const invalidPatchTool = await mcpPost(devServer.url, {
+    const invalidPatchTool = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 101,
       method: "tools/call",
@@ -1218,7 +1265,7 @@ describe("server", async () => {
       (invalidPatchTool.json?.result as { isError?: boolean }).isError,
     ).toBe(true);
 
-    const badResource = await mcpPost(devServer.url, {
+    const badResource = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 11,
       method: "resources/read",
@@ -1226,7 +1273,7 @@ describe("server", async () => {
     });
     expect(badResource.json?.error).toBeDefined();
 
-    const missingResource = await mcpPost(devServer.url, {
+    const missingResource = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 12,
       method: "resources/read",
@@ -1234,7 +1281,7 @@ describe("server", async () => {
     });
     expect(missingResource.json?.error).toBeDefined();
 
-    const resourcesRes = await mcpPost(devServer.url, {
+    const resourcesRes = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
       jsonrpc: "2.0",
       id: 13,
       method: "resources/list",
@@ -1249,7 +1296,7 @@ describe("server", async () => {
     expect(resources.map((r) => r.uri)).toContain("doc://notes");
 
     // Live multiplexed WebSocket broadcasts from MCP patch_document
-    const ws = await openSocket(devServer.url);
+    const ws = await openSocket(devServer.url, bdflCookie);
     try {
       const snapCheck = nextMessage(ws, (m) => m.doc === "checklist");
       const snapSummary = nextMessage(ws, (m) => m.doc === "summary");
@@ -1259,7 +1306,7 @@ describe("server", async () => {
 
       const checklistBroadcast = nextMessage(ws, (m) => m.doc === "checklist");
       const summaryBroadcast = nextMessage(ws, (m) => m.doc === "summary");
-      await mcpPost(devServer.url, {
+      await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
         jsonrpc: "2.0",
         id: 14,
         method: "tools/call",
@@ -1289,7 +1336,7 @@ describe("server", async () => {
         { op: "replace", path: "/total", value: 4 },
       ]);
 
-      const readRes = await mcpPost(devServer.url, {
+      const readRes = await ((body: unknown) => mcpPost(devServer.url, body, { cookie: bdflCookie }))( {
         jsonrpc: "2.0",
         id: 16,
         method: "resources/read",
@@ -1324,6 +1371,7 @@ describe("server", async () => {
     });
     await runStdioBridge({
       endpoint: new URL("/mcp", devServer.url).toString(),
+      token: ROOT_TOKEN,
       input,
       write: (chunk) => stdioOut.push(chunk),
     });
@@ -1350,7 +1398,8 @@ describe("server", async () => {
   });
 
   test("production mode serves minified page and assets", async () => {
-    const res = await fetch(prodServer.url);
+    const prodCookie = await signIn(prodServer.url);
+    const res = await fetch(prodServer.url, { headers: { cookie: prodCookie } });
     expect(res.status).toBe(200);
 
     const html = await res.text();
@@ -1363,5 +1412,484 @@ describe("server", async () => {
     expect(jsRes.status).toBe(200);
     const jsBody = await jsRes.text();
     expect(jsBody.length).toBeGreaterThan(0);
+  });
+});
+
+describe("auth & trust rules", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hello-auth-"));
+  const ROOT_TOKEN = "bdfl-secret-root-token-128bit";
+
+  await Bun.write(
+    join(dir, "welcome.json"),
+    JSON.stringify({ greeting: "Hi" }, null, 2),
+  );
+  await Bun.write(
+    join(dir, "checklist.json"),
+    JSON.stringify({ title: "Tasks", items: [] }, null, 2),
+  );
+  await Bun.write(
+    join(dir, "workspace.json"),
+    JSON.stringify(
+      {
+        cards: [
+          { tag: "hello-greeting", ref: "doc://welcome" },
+          { tag: "members-card", ref: "doc://members" },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const server = createServer({
+    port: 0,
+    development: true,
+    dataDir: dir,
+    rootToken: ROOT_TOKEN,
+  });
+
+  afterAll(async () => {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  async function signInLink(
+    linkOrToken: string,
+  ): Promise<{ res: Response; cookie: string }> {
+    const path = linkOrToken.startsWith("/auth/")
+      ? linkOrToken
+      : `/auth/${linkOrToken}`;
+    const res = await fetch(new URL(path, server.url), { redirect: "manual" });
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    return { res, cookie: setCookie.split(";")[0] ?? "" };
+  }
+
+  async function action(
+    cookie: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; json: Record<string, unknown> }> {
+    const res = await fetch(new URL("/auth/action", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  }
+
+  async function readMembersView(cookie: string): Promise<Record<string, unknown>> {
+    const res = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_document", arguments: { doc: "members" } },
+      },
+      { cookie },
+    );
+    const text = (
+      res.json?.result as { content: Array<{ text: string }> }
+    ).content[0]!.text;
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  test("seals 128-bit tokens with AES-GCM derived from ROOT_TOKEN and fails with wrong key", () => {
+    const token = generateToken();
+    expect(Buffer.from(token, "base64url").length).toBe(16);
+    expect(hashToken(token)).toHaveLength(64);
+
+    const key = deriveSealKey(ROOT_TOKEN);
+    const wrongKey = deriveSealKey("other-secret");
+    const sealed = sealToken(token, key);
+    expect(sealed).not.toContain(token);
+    expect(unsealToken(sealed, key)).toBe(token);
+    expect(() => unsealToken(sealed, wrongKey)).toThrow();
+    expect(() => unsealToken("short", key)).toThrow("Invalid sealed token");
+  });
+
+  test("rejects unauthenticated requests with short note and enforces cookie attributes on sign-in", async () => {
+    const home = await fetch(server.url);
+    expect(home.status).toBe(401);
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain("sign-in link");
+    expect(homeHtml).not.toContain("hello-greeting");
+    expect(homeHtml).not.toContain("workspace");
+
+    expect((await fetch(new URL("/ws", server.url))).status).toBe(401);
+    expect(
+      (await mcpPost(server.url, { jsonrpc: "2.0", id: 1, method: "ping" }))
+        .status,
+    ).toBe(401);
+    expect((await action("", { kind: "invite", name: "Eve" })).status).toBe(401);
+
+    // Sign in as BDFL via ROOT_TOKEN
+    const bdflSignIn = await signInLink(ROOT_TOKEN);
+    expect(bdflSignIn.res.status).toBe(302);
+    expect(bdflSignIn.res.headers.get("location")).toBe("/");
+    const setCookie = bdflSignIn.res.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Max-Age=31536000");
+
+    // Verify ROOT_TOKEN is NEVER stored on disk in data/members.json
+    const diskText = await Bun.file(join(dir, "members.json")).text();
+    expect(diskText).not.toContain(ROOT_TOKEN);
+    expect(diskText).not.toContain(hashToken(ROOT_TOKEN));
+  });
+
+  test("enforces invites, link visibility, read-only rules, BDFL precedence, link replacement, and removal lifecycle", async () => {
+    const { cookie: bdflCookie } = await signInLink(ROOT_TOKEN);
+
+    // BDFL invites Alice and Dave
+    const invAlice = await action(bdflCookie, { kind: "invite", name: "Alice" });
+    expect(invAlice.status).toBe(200);
+    const aliceId = String(invAlice.json.id);
+    const aliceLink = String(invAlice.json.link);
+    const aliceToken = aliceLink.slice("/auth/".length);
+    expect(Buffer.from(aliceToken, "base64url").length).toBe(16);
+
+    const invDave = await action(bdflCookie, { kind: "invite", name: "Dave" });
+    expect(invDave.status).toBe(200);
+    const daveId = String(invDave.json.id);
+    const daveLink = String(invDave.json.link);
+
+    // Disk never stores raw tokens — only hash + sealed copy
+    const diskText = await Bun.file(join(dir, "members.json")).text();
+    expect(diskText).not.toContain(aliceToken);
+    expect(diskText).toContain(hashToken(aliceToken));
+
+    // Alice signs in and invites Bob
+    const { cookie: aliceCookie } = await signInLink(aliceLink);
+    const { cookie: daveCookie } = await signInLink(daveLink);
+
+    const invBob = await action(aliceCookie, { kind: "invite", name: "Bob" });
+    expect(invBob.status).toBe(200);
+    const bobId = String(invBob.json.id);
+    const bobLink = String(invBob.json.link);
+    const { cookie: bobCookie } = await signInLink(bobLink);
+
+    // Bob invites Carol
+    const invCarol = await action(bobCookie, { kind: "invite", name: "Carol" });
+    expect(invCarol.status).toBe(200);
+    const carolId = String(invCarol.json.id);
+    const carolLink = String(invCarol.json.link);
+    const { cookie: carolCookie } = await signInLink(carolLink);
+
+    // Link visibility:
+    // Alice sees Alice + Bob, NOT BDFL, Dave, or Carol
+    const aliceView = await readMembersView(aliceCookie);
+    const aliceMembers = aliceView.members as Array<Record<string, unknown>>;
+    expect(aliceMembers.find((m) => m.id === "bdfl")?.link).toBeUndefined();
+    expect(aliceMembers.find((m) => m.id === aliceId)?.link).toBe(aliceLink);
+    expect(aliceMembers.find((m) => m.id === bobId)?.link).toBe(bobLink);
+    expect(aliceMembers.find((m) => m.id === daveId)?.link).toBeUndefined();
+    expect(aliceMembers.find((m) => m.id === carolId)?.link).toBeUndefined();
+    expect(JSON.stringify(aliceView)).not.toContain("tokenHash");
+    expect(JSON.stringify(aliceView)).not.toContain("tokenSealed");
+
+    // BDFL sees everyone including BDFL
+    const bdflView = await readMembersView(bdflCookie);
+    const bdflMembers = bdflView.members as Array<Record<string, unknown>>;
+    expect(bdflMembers.find((m) => m.id === "bdfl")?.link).toBe(`/auth/${ROOT_TOKEN}`);
+    expect(bdflMembers.find((m) => m.id === aliceId)?.link).toBe(aliceLink);
+    expect(bdflMembers.find((m) => m.id === bobId)?.link).toBe(bobLink);
+    expect(bdflMembers.find((m) => m.id === carolId)?.link).toBe(carolLink);
+
+    // Direct raw JSON Patch to "members" is blocked by the single trust function
+    const rawMembersPatch = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "members",
+            patch: [{ op: "replace", path: "/members/0/name", value: "Hacked" }],
+          },
+        },
+      },
+      { cookie: bdflCookie },
+    );
+    expect((rawMembersPatch.json?.result as { isError?: boolean }).isError).toBe(true);
+
+    // Read-only rules:
+    expect(
+      (await action(aliceCookie, { kind: "set-readonly", targetId: bobId, reason: "  " })).status,
+    ).toBe(403);
+    expect(
+      (await action(aliceCookie, { kind: "set-readonly", targetId: daveId, reason: "nope" })).status,
+    ).toBe(403);
+    expect(
+      (await action(bdflCookie, { kind: "set-readonly", targetId: "bdfl", reason: "nope" })).status,
+    ).toBe(403);
+
+    // Alice makes Bob read-only with a reason
+    expect(
+      (await action(aliceCookie, { kind: "set-readonly", targetId: bobId, reason: "Cooling off" })).status,
+    ).toBe(200);
+
+    // While read-only, Bob cannot patch docs over WS or invite anyone
+    const bobWs = await openSocket(server.url, bobCookie);
+    const bobErr = nextMessage(bobWs, (m) => m.type === "error");
+    bobWs.send(
+      JSON.stringify({
+        type: "patch",
+        doc: "welcome",
+        patch: [{ op: "replace", path: "/greeting", value: "Blocked" }],
+      }),
+    );
+    expect(String((await bobErr).error)).toContain("Cooling off");
+    expect((await action(bobCookie, { kind: "invite", name: "Blocked" })).status).toBe(403);
+
+    // Alice can undo her own read-only
+    expect(
+      (await action(aliceCookie, { kind: "clear-readonly", targetId: bobId })).status,
+    ).toBe(200);
+
+    // Now BDFL makes Bob read-only — Alice CANNOT undo what BDFL did!
+    expect(
+      (await action(bdflCookie, { kind: "set-readonly", targetId: bobId, reason: "BDFL decree" })).status,
+    ).toBe(200);
+    const aliceUndoBdfl = await action(aliceCookie, {
+      kind: "clear-readonly",
+      targetId: bobId,
+    });
+    expect(aliceUndoBdfl.status).toBe(403);
+    expect(String(aliceUndoBdfl.json.error)).toContain("Only the BDFL");
+    expect(
+      (await action(bdflCookie, { kind: "clear-readonly", targetId: bobId })).status,
+    ).toBe(200);
+
+    // Replace link rules
+    expect(
+      (await action(daveCookie, { kind: "replace-link", targetId: bobId })).status,
+    ).toBe(403);
+    expect(
+      (await action(bdflCookie, { kind: "replace-link", targetId: "bdfl" })).status,
+    ).toBe(403);
+
+    // Subscribe Bob on old socket, then Alice replaces Bob link -> old socket told & closed without leaking new link!
+    bobWs.send(JSON.stringify({ type: "subscribe", doc: "members" }));
+    await nextMessage(bobWs, (m) => m.doc === "members");
+
+    const receivedBeforeClose: Array<Record<string, unknown>> = [];
+    bobWs.addEventListener("message", (event) => {
+      receivedBeforeClose.push(
+        JSON.parse(String(event.data)) as Record<string, unknown>,
+      );
+    });
+    const bobRevokedMsg = nextMessage(bobWs, (m) => m.type === "revoked");
+    const bobClosed = new Promise<number>((resolve) => {
+      bobWs.addEventListener("close", (e) => resolve(e.code), { once: true });
+    });
+
+    const replacedBob = await action(aliceCookie, {
+      kind: "replace-link",
+      targetId: bobId,
+    });
+    expect(replacedBob.status).toBe(200);
+    const bobNewLink = String(replacedBob.json.link);
+    expect(bobNewLink).not.toBe(bobLink);
+
+    expect(String((await bobRevokedMsg).reason)).toContain("replaced");
+    expect(await bobClosed).toBe(4001);
+    expect(JSON.stringify(receivedBeforeClose)).not.toContain(bobNewLink);
+
+    // Old link no longer opens; new link works!
+    expect((await signInLink(bobLink)).res.status).toBe(401);
+    const { cookie: bobNewCookie, res: bobNewRes } = await signInLink(bobNewLink);
+    expect(bobNewRes.status).toBe(302);
+
+    // Removal rules
+    expect(
+      (await action(aliceCookie, { kind: "remove-member", targetId: aliceId, reason: "self" })).status,
+    ).toBe(403);
+    expect(
+      (await action(bdflCookie, { kind: "remove-member", targetId: "bdfl", reason: "bdfl" })).status,
+    ).toBe(403);
+    expect(
+      (await action(aliceCookie, { kind: "remove-member", targetId: bobId, reason: "" })).status,
+    ).toBe(403);
+    expect(
+      (await action(daveCookie, { kind: "remove-member", targetId: bobId, reason: "not mine" })).status,
+    ).toBe(403);
+
+    // Open a socket as Bob, then Alice removes Bob with a reason
+    const bobWs2 = await openSocket(server.url, bobNewCookie);
+    const bobKickMsg = nextMessage(bobWs2, (m) => m.type === "revoked");
+    const bobKickClose = new Promise<number>((resolve) => {
+      bobWs2.addEventListener("close", (e) => resolve(e.code), { once: true });
+    });
+
+    const removeBob = await action(aliceCookie, {
+      kind: "remove-member",
+      targetId: bobId,
+      reason: "Thanks for helping out — project wrapped.",
+    });
+    expect(removeBob.status).toBe(200);
+
+    // Open page told why and closed
+    expect((await bobKickMsg).reason).toBe(
+      "Thanks for helping out — project wrapped.",
+    );
+    expect(await bobKickClose).toBe(4001);
+
+    // Carol (Bob invitee) moved up to Alice (Bob inviter)!
+    const aliceAfter = await readMembersView(aliceCookie);
+    const carolEntry = (
+      aliceAfter.members as Array<Record<string, unknown>>
+    ).find((m) => m.id === carolId);
+    expect(carolEntry?.invitedBy).toBe(aliceId);
+    expect(carolEntry?.link).toBe(carolLink);
+
+    // Bob key is deleted from members.json
+    const diskAfterRemove = JSON.parse(
+      await Bun.file(join(dir, "members.json")).text(),
+    ) as { members: Array<{ id: string }> };
+    expect(diskAfterRemove.members.some((m) => m.id === bobId)).toBe(false);
+
+    // Bob old link shows those words ONCE, then NEVER opens again!
+    const firstOpen = await fetch(new URL(bobNewLink, server.url), {
+      redirect: "manual",
+    });
+    expect(firstOpen.status).toBe(410);
+    expect(await firstOpen.text()).toContain(
+      "Thanks for helping out — project wrapped.",
+    );
+
+    const secondOpen = await fetch(new URL(bobNewLink, server.url), {
+      redirect: "manual",
+    });
+    expect(secondOpen.status).toBe(401);
+    const secondText = await secondOpen.text();
+    expect(secondText).not.toContain("project wrapped");
+    expect(secondText).toContain("sign-in link");
+
+    // Carol can still sign in & replace her own link
+    const carolSelfReplace = await action(carolCookie, {
+      kind: "replace-link",
+      targetId: carolId,
+    });
+    expect(carolSelfReplace.status).toBe(200);
+  });
+
+  test("supports up to 10 labelled agent links that act as the member, cannot change the group, and can be revoked", async () => {
+    const { cookie: bdflCookie } = await signInLink(ROOT_TOKEN);
+    const inv = await action(bdflCookie, { kind: "invite", name: "AgentOwner" });
+    const ownerId = String(inv.json.id);
+    const { cookie: ownerCookie } = await signInLink(String(inv.json.link));
+
+    // Create 10 labelled agent links — 11th is rejected
+    const agentLinks: Array<{ id: string; link: string; token: string }> = [];
+    for (let i = 1; i <= 10; i++) {
+      const created = await action(ownerCookie, {
+        kind: "create-agent",
+        label: `Bot ${i}`,
+      });
+      expect(created.status).toBe(200);
+      const link = String(created.json.link);
+      agentLinks.push({
+        id: String(created.json.id),
+        link,
+        token: link.slice("/auth/".length),
+      });
+    }
+    const eleventh = await action(ownerCookie, {
+      kind: "create-agent",
+      label: "Bot 11",
+    });
+    expect(eleventh.status).toBe(403);
+    expect(String(eleventh.json.error)).toContain("Maximum of 10");
+
+    // Agent link signs in and acts as the member on normal docs (WS & MCP)
+    const bot1 = agentLinks[0]!;
+    const { cookie: botCookie, res: botSignIn } = await signInLink(bot1.link);
+    expect(botSignIn.status).toBe(302);
+
+    const botPatchWelcome = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "welcome",
+            patch: [{ op: "replace", path: "/greeting", value: "Updated by Bot 1" }],
+          },
+        },
+      },
+      { token: bot1.token },
+    );
+    expect((botPatchWelcome.json?.result as { isError?: boolean }).isError).toBeUndefined();
+
+    // Agent link CANNOT change the group or see secret links
+    expect(
+      (await action(botCookie, { kind: "invite", name: "Sneaky" })).status,
+    ).toBe(403);
+    expect(
+      (await action(botCookie, { kind: "create-agent", label: "Sub-bot" })).status,
+    ).toBe(403);
+    expect(
+      (await action(botCookie, { kind: "revoke-agent", agentId: bot1.id })).status,
+    ).toBe(403);
+    const botMembersView = await readMembersView(botCookie);
+    expect(botMembersView.viewerIsAgent).toBe(true);
+    expect(botMembersView.agents).toEqual([]);
+    for (const m of botMembersView.members as Array<Record<string, unknown>>) {
+      expect(m.link).toBeUndefined();
+    }
+
+    // When owner is made read-only, agent link is also blocked from writing
+    await action(bdflCookie, {
+      kind: "set-readonly",
+      targetId: ownerId,
+      reason: "Paused",
+    });
+    const blockedBotPatch = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "welcome",
+            patch: [{ op: "replace", path: "/greeting", value: "Should fail" }],
+          },
+        },
+      },
+      { token: bot1.token },
+    );
+    expect((blockedBotPatch.json?.result as { isError?: boolean }).isError).toBe(true);
+    await action(bdflCookie, { kind: "clear-readonly", targetId: ownerId });
+
+    // Taking back (revoking) an agent link closes its open pages and stops it working
+    const botWs = await openSocket(server.url, botCookie);
+    const botRevoked = nextMessage(botWs, (m) => m.type === "revoked");
+    const botClosed = new Promise<number>((resolve) => {
+      botWs.addEventListener("close", (e) => resolve(e.code), { once: true });
+    });
+
+    const revoked = await action(ownerCookie, {
+      kind: "revoke-agent",
+      agentId: bot1.id,
+    });
+    expect(revoked.status).toBe(200);
+    expect(String((await botRevoked).reason)).toContain("revoked");
+    expect(await botClosed).toBe(4001);
+    expect((await signInLink(bot1.link)).res.status).toBe(401);
+
+    // Direct trust function check for unauthenticated actor
+    expect(() =>
+      authorizeWrite(null, { members: [], agents: [], revokedNotes: {} }, {
+        kind: "doc-create",
+        doc: "x",
+      }),
+    ).toThrow("Authentication required");
   });
 });

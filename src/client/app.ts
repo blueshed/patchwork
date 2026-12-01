@@ -6,6 +6,7 @@ import { registerLucideIcons } from "./icons.ts";
 import "./components/hello-greeting.ts";
 import "./components/summary-bar.ts";
 import "./components/checklist-card.ts";
+import "./components/members-card.ts";
 
 registerLucideIcons();
 observeDomDocuments();

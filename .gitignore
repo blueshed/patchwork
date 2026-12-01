@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 skills/
+.env
+.env.*
+data/members.json

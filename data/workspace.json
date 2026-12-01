@@ -12,6 +12,10 @@
       "tag": "checklist-card",
       "ref": "doc://checklist",
       "dataItemTag": "checklist-item"
+    },
+    {
+      "tag": "members-card",
+      "ref": "doc://members"
     }
   ]
 }

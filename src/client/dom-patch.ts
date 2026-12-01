@@ -2,10 +2,10 @@ import {
   isRecord,
   parseArrayIndex,
   parsePointer,
+  VALID_DOC_NAME,
   type JsonPatchOperation,
 } from "../json-patch.ts";
 
-const VALID_DOC_NAME = /^[a-z0-9_-]+$/i;
 const CUSTOM_ELEMENT_TAG_RE = /^[a-z][a-z0-9]*-[a-z0-9-]*$/i;
 const SAFE_BUILTIN_TAGS = new Set(["div", "span", "li"]);
 const VALID_ATTR_RE = /^[a-z][a-z0-9:-]*$/i;

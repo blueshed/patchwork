@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.1] - 2026-12-01
+
+### Changed
+- Converted `<members-card>` (`src/client/components/members-card.ts`) into a `<wa-dialog light-dismiss>` modal opened from a compact top-right pill button.
+- Added `.env`, `.env.*`, and runtime `data/members.json` to `.gitignore`.
+
+### Fixed
+- Specified `data: {} as WsData` on `Bun.serve`'s `websocket` handler in `src/server.ts` so TypeScript LSP infers `ServerWebSocket<WsData>` with zero diagnostics.
+
+## [0.8.0] - 2026-11-30
+
+### Added
+- Passwordless sign-in by secret link (`/auth/<token>`) with year-long `HttpOnly; SameSite=Lax` cookie auth across HTTP, `/ws`, and `/mcp`, and a minimal short note page for unauthenticated visitors (`src/auth.ts`, `src/server.ts`).
+- Shared group document (`data/members.json`) with BDFL (`ROOT_TOKEN`, never stored), 128-bit random member/agent tokens stored only as SHA-256 hashes plus AES-256-GCM-sealed copies (HKDF-derived from `ROOT_TOKEN`), viewer-scoped link projection, and one-time removal farewell notes.
+- Single trust function `authorizeWrite` in `src/auth.ts` gating every write (`/ws`, `/mcp`, `/auth/action`, and UI capability flags): invites by name, inviter/BDFL read-only with required reason and BDFL-only undo, inviter/BDFL removal with required reason and invitee promotion, link replacement closing old sessions, and up to 10 revocable labelled agent links per member.
+- Pure `<members-card>` Web Component (`src/client/components/members-card.ts`) synced over Light DOM, plus live session-revocation handling in `src/client/dom-sync.ts`.
+
+## [0.7.4] - 2026-11-30
+
+### Changed
+- Unified SSR rendering in `src/server.ts` onto `applyPatchToElement` from `src/client/dom-patch.ts` via a minimal `HtmlNode` adapter (`DomElementLike`) and recursive `hydrateNode`, removing the duplicate JSON-to-Light-DOM renderer (`renderDocContent` / `renderSlotItemHtml`).
+- Consolidated `VALID_DOC_NAME` into `src/json-patch.ts`, derived MCP `SERVER_INFO.version` from `package.json`, added a `sendError` WebSocket helper in `src/server.ts`, and simplified `listInfo()` in `src/store.ts` and `ws.open` in `src/client/dom-sync.ts`.
+
 ## [0.7.3] - 2026-11-30
 
 ### Fixed

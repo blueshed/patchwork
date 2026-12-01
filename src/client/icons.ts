@@ -1,15 +1,24 @@
 import { registerIconLibrary } from "@awesome.me/webawesome/dist/components/icon/library.js";
 import {
   Bell,
+  Bot,
   Check,
+  Copy,
   Heart,
   Home,
+  Lock,
   Moon,
   Plus,
+  RefreshCw,
   Rocket,
+  Shield,
   Sparkles,
   Sun,
   Trash2,
+  Unlock,
+  UserPlus,
+  Users,
+  UserX,
   Zap,
   type IconNode,
 } from "lucide";
@@ -26,6 +35,15 @@ const LUCIDE_ICONS: Record<string, IconNode> = {
   zap: Zap,
   plus: Plus,
   "trash-2": Trash2,
+  users: Users,
+  copy: Copy,
+  "refresh-cw": RefreshCw,
+  shield: Shield,
+  lock: Lock,
+  unlock: Unlock,
+  bot: Bot,
+  "user-plus": UserPlus,
+  "user-x": UserX,
 };
 
 export const AVAILABLE_ICONS = Object.keys(LUCIDE_ICONS);

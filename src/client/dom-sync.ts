@@ -22,6 +22,12 @@ export interface AppToastDetail {
   duration?: number;
 }
 
+export interface DomSyncOptions {
+  onError?: (message: string, doc?: string) => void;
+  onRevoked?: (reason: string) => void;
+  headers?: Record<string, string>;
+}
+
 export type SyncTarget = Element | (DomElementLike & EventTarget);
 
 export interface DomSyncClient {
@@ -40,8 +46,14 @@ function readRev(el: SyncTarget): number | undefined {
 
 export function createDomSyncClient(
   url: string,
-  onError?: (message: string, doc?: string) => void,
+  optionsOrOnError?: DomSyncOptions | ((message: string, doc?: string) => void),
 ): DomSyncClient {
+  const opts: DomSyncOptions =
+    typeof optionsOrOnError === "function"
+      ? { onError: optionsOrOnError }
+      : (optionsOrOnError ?? {});
+  const { onError, onRevoked, headers } = opts;
+
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
@@ -84,7 +96,7 @@ export function createDomSyncClient(
 
   const sendPatch = (doc: string, patch: JsonPatchOperation[]) => {
     if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "patch", doc, patch }));
+      sendJson({ type: "patch", doc, patch });
     } else {
       pendingPatches.push({ doc, patch });
     }
@@ -137,29 +149,38 @@ export function createDomSyncClient(
     sendSubscribe(doc, readRev(element));
   };
 
+  const close = () => {
+    closed = true;
+    for (const el of [...docByElement.keys()]) {
+      detach(el);
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    socket?.close();
+    socket = null;
+  };
+
   const connect = () => {
     if (closed) return;
-    const ws = new WebSocket(url);
+    const ws = headers
+      ? new (WebSocket as unknown as new (
+          u: string,
+          o: { headers: Record<string, string> },
+        ) => WebSocket)(url, { headers })
+      : new WebSocket(url);
     socket = ws;
 
     ws.addEventListener("open", () => {
       for (const doc of elementsByDoc.keys()) {
         if (ws.readyState !== WebSocket.OPEN) break;
-        const rev = commonRevFor(doc);
-        ws.send(
-          JSON.stringify(
-            rev !== undefined
-              ? { type: "subscribe", doc, rev }
-              : { type: "subscribe", doc },
-          ),
-        );
+        sendSubscribe(doc, commonRevFor(doc));
       }
       while (pendingPatches.length > 0 && ws.readyState === WebSocket.OPEN) {
         const next = pendingPatches.shift();
         if (next) {
-          ws.send(
-            JSON.stringify({ type: "patch", doc: next.doc, patch: next.patch }),
-          );
+          sendJson({ type: "patch", doc: next.doc, patch: next.patch });
         }
       }
     });
@@ -205,6 +226,12 @@ export function createDomSyncClient(
             );
           }
         } else if (
+          payload.type === "revoked" &&
+          typeof payload.reason === "string"
+        ) {
+          close();
+          onRevoked?.(payload.reason);
+        } else if (
           payload.type === "error" &&
           typeof payload.error === "string"
         ) {
@@ -220,7 +247,11 @@ export function createDomSyncClient(
       }
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
+      if (event.code === 4001) {
+        closed = true;
+        return;
+      }
       if (!closed) {
         reconnectTimer = setTimeout(connect, 1000);
       }
@@ -233,19 +264,41 @@ export function createDomSyncClient(
     attach,
     detach,
     sendPatch,
-    close() {
-      closed = true;
-      for (const el of [...docByElement.keys()]) {
-        detach(el);
-      }
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      socket?.close();
-      socket = null;
-    },
+    close,
   };
+}
+
+export function renderClosedPage(reason: string, newLink?: string): void {
+  const body = document.body;
+  body.innerHTML = "";
+  body.style.margin = "0";
+  body.style.minHeight = "100vh";
+  body.style.display = "grid";
+  body.style.placeItems = "center";
+  body.style.padding = "1.5rem";
+
+  const box = document.createElement("div");
+  box.setAttribute("data-session-closed", "");
+  box.style.maxWidth = "32rem";
+  box.style.textAlign = "center";
+  box.style.fontFamily = "system-ui, -apple-system, sans-serif";
+  box.style.lineHeight = "1.6";
+
+  const msg = document.createElement("p");
+  msg.textContent = reason;
+  box.append(msg);
+
+  if (newLink) {
+    const fullUrl = new URL(newLink, location.origin).toString();
+    const linkRow = document.createElement("p");
+    const anchor = document.createElement("a");
+    anchor.href = newLink;
+    anchor.textContent = fullUrl;
+    linkRow.append("New sign-in link: ", anchor);
+    box.append(linkRow);
+  }
+
+  body.append(box);
 }
 
 export function observeDomDocuments(
@@ -255,11 +308,23 @@ export function observeDomDocuments(
   const url = `${wsProtocol}//${location.host}/ws`;
   const tracked = new Set<Element>();
 
-  const client = createDomSyncClient(url, (message, doc) => {
-    console.error(
-      doc ? `[${doc}] JSON Patch error:` : "JSON Patch error:",
-      message,
-    );
+  const client = createDomSyncClient(url, {
+    onError(message, doc) {
+      console.error(
+        doc ? `[${doc}] JSON Patch error:` : "JSON Patch error:",
+        message,
+      );
+      document.dispatchEvent(
+        new CustomEvent<AppToastDetail>("app-toast", {
+          detail: { message, icon: "lock", variant: "danger" },
+        }),
+      );
+    },
+    onRevoked(reason) {
+      if (!document.querySelector("[data-session-closed]")) {
+        renderClosedPage(reason);
+      }
+    },
   });
 
   const syncElement = (el: Element) => {

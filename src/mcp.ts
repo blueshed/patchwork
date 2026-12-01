@@ -1,8 +1,12 @@
-import { isJsonPatch } from "./json-patch.ts";
+import pkg from "../package.json";
+import { isJsonPatch, type JsonPatchOperation } from "./json-patch.ts";
 import type { JsonDocumentStore } from "./store.ts";
 
 export interface McpContext {
   store: JsonDocumentStore;
+  readDocument?: (doc: string) => Promise<unknown>;
+  createDocument?: (doc: string, data: unknown) => Promise<unknown>;
+  patchDocument?: (doc: string, patch: JsonPatchOperation[]) => Promise<unknown>;
 }
 
 interface JsonRpcRequest {
@@ -21,6 +25,7 @@ interface JsonRpcResponse {
 
 export interface StdioBridgeOptions {
   endpoint?: string;
+  token?: string;
   input?: ReadableStream<Uint8Array>;
   write?: (chunk: string) => void;
 }
@@ -28,7 +33,7 @@ export interface StdioBridgeOptions {
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
   name: "hello-mcp",
-  version: "0.7.3",
+  version: pkg.version,
 };
 
 const TOOLS = [
@@ -150,7 +155,7 @@ async function callTool(
       if (!doc) {
         return toolText('Expected "doc" argument', true);
       }
-      const data = await ctx.store.get(doc);
+      const data = await (ctx.readDocument ? ctx.readDocument(doc) : ctx.store.get(doc));
       return toolText(data);
     }
 
@@ -159,7 +164,7 @@ async function callTool(
       if (!doc || !("data" in args)) {
         return toolText('Expected "doc" and "data" arguments', true);
       }
-      const created = await ctx.store.create(doc, args.data);
+      const created = await (ctx.createDocument ? ctx.createDocument(doc, args.data) : ctx.store.create(doc, args.data));
       return toolText({ doc, document: created });
     }
 
@@ -171,7 +176,7 @@ async function callTool(
       if (!isJsonPatch(args.patch)) {
         return toolText("Expected patch to be an RFC 6902 JSON Patch array", true);
       }
-      const updated = await ctx.store.patch(doc, args.patch);
+      const updated = await (ctx.patchDocument ? ctx.patchDocument(doc, args.patch) : ctx.store.patch(doc, args.patch));
       return toolText({ doc, patch: args.patch, document: updated });
     }
 
@@ -268,7 +273,7 @@ export async function handleMcpMessage(
           return err(id, -32602, `Unsupported resource URI "${uri}"`);
         }
         const doc = uri.slice("doc://".length);
-        const data = await ctx.store.get(doc);
+        const data = await (ctx.readDocument ? ctx.readDocument(doc) : ctx.store.get(doc));
         return ok(id, {
           contents: [
             {
@@ -302,6 +307,7 @@ export async function runStdioBridge(
   const endpoint =
     options.endpoint ??
     `${(process.env.HELLO_SERVER_URL ?? "http://localhost:3000").replace(/\/$/, "")}/mcp`;
+  const token = options.token ?? process.env.AUTH_TOKEN ?? process.env.ROOT_TOKEN;
   const reader = (options.input ?? Bun.stdin.stream()).getReader();
   const write = options.write ?? ((chunk: string) => process.stdout.write(chunk));
   const decoder = new TextDecoder();
@@ -324,6 +330,7 @@ export async function runStdioBridge(
               headers: {
                 "content-type": "application/json",
                 accept: "application/json",
+                ...(token ? { authorization: `Bearer ${token}` } : {}),
               },
               body: line,
             });
