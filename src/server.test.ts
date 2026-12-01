@@ -1531,6 +1531,15 @@ describe("auth & trust rules", async () => {
     expect(setCookie).toContain("SameSite=Lax");
     expect(setCookie).toContain("Max-Age=31536000");
 
+    // POST /auth/logout clears the cookie without invalidating the link
+    const logoutRes = await fetch(new URL("/auth/logout", server.url), {
+      method: "POST",
+      headers: { cookie: bdflSignIn.cookie },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect((await signInLink(ROOT_TOKEN)).res.status).toBe(302);
+
     // Verify ROOT_TOKEN is NEVER stored on disk in data/members.json
     const diskText = await Bun.file(join(dir, "members.json")).text();
     expect(diskText).not.toContain(ROOT_TOKEN);

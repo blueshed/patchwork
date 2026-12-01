@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.2] - 2026-12-01
+
+### Added
+- Added `POST /auth/logout` in `src/server.ts` and a `Sign out` button in the `<members-card>` modal footer (`src/client/components/members-card.ts`, `src/client/icons.ts`) to clear the browser's auth cookie without revoking the member's secret link.
+
 ## [0.8.1] - 2026-12-01
 
 ### Changed

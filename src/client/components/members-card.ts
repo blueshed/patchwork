@@ -319,6 +319,16 @@ export class MembersCard extends HTMLElement {
     hiddenAgentsSlot.name = "agents";
     hiddenAgentsSlot.hidden = true;
 
+    const footer = document.createElement("div");
+    footer.slot = "footer";
+    const signOutBtn = this.makeActionButton("Sign out", "log-out", () => {
+      void (async () => {
+        await fetch("/auth/logout", { method: "POST" });
+        location.href = "/";
+      })();
+    });
+    footer.append(signOutBtn);
+
     this.dialogEl.append(
       dialogLabel,
       this.bannerEl,
@@ -326,6 +336,7 @@ export class MembersCard extends HTMLElement {
       this.reasonBoxEl,
       this.inviteFormEl,
       this.agentsSectionEl,
+      footer,
     );
 
     shadow.append(

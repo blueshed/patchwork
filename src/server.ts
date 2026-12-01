@@ -348,6 +348,18 @@ export function createServer(options: ServerOptions = {}) {
     development,
     routes: {
       "/_shell": index,
+      "/auth/logout": {
+        POST: (req) =>
+          Response.json(
+            { ok: true },
+            {
+              headers: {
+                "set-cookie": buildClearAuthCookie(isSecureRequest(req)),
+                "cache-control": "no-store",
+              },
+            },
+          ),
+      },
       "/auth/action": {
         POST: async (req) => {
           const actor = await authenticateRequest(req);
