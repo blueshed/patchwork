@@ -38,7 +38,6 @@ describe("JsonDocumentStore", () => {
     expect(events).toHaveLength(1);
     expect(events[0]!.rev).toBe(2);
 
-    // A fresh store reading the same folder sees the persisted change
     const fresh = new JsonDocumentStore(dir);
     expect(await fresh.get("notes")).toEqual({ title: "Ideas", count: 3 });
   });
@@ -70,7 +69,6 @@ describe("JsonDocumentStore", () => {
     await store.patch("tasks", [{ op: "replace", path: "/items/a/done", value: true }]);
     expect(viewPatches).toEqual([[{ op: "replace", path: "/done", value: 1 }]]);
 
-    // Views are read-only
     await expect(store.patch("summary", [{ op: "replace", path: "/done", value: 9 }])).rejects.toThrow(/read-only/);
   });
 
@@ -102,5 +100,72 @@ describe("JsonDocumentStore", () => {
     expect(() => store.defineView({ name: "../escape", deps: [], compute: () => ({}) })).toThrow(/Invalid document name/);
     store.defineView({ name: "v1", deps: ["v2"], compute: () => ({}) });
     expect(() => store.defineView({ name: "v2", deps: ["v1"], compute: () => ({}) })).toThrow(/Circular/);
+  });
+
+  test("serializes concurrent multi-doc transactions deadlock-free with zero oversell", async () => {
+    const dir = makeTempDir();
+    const store = new JsonDocumentStore(dir);
+
+    await store.create("menu", { stock: 1 });
+    await store.create("orders", { count: 0 });
+
+    const takeLast = (docOrder: string[], buyer: string) =>
+      store.transaction(docOrder, async (tx) => {
+        const menu = await tx.get<{ stock: number }>("menu");
+        const orders = await tx.get<{ count: number }>("orders");
+        await Bun.sleep(10); // force interleaving if locks were not held
+        if (menu.stock < 1) throw new Error(`Out of stock for ${buyer}`);
+        tx.set("menu", { stock: menu.stock - 1 });
+        tx.set("orders", { count: orders.count + 1 });
+        return buyer;
+      });
+
+    // Opposite docName ordering must NOT deadlock, and exactly one buyer wins
+    const results = await Promise.allSettled([
+      takeLast(["orders", "menu"], "Ann"),
+      takeLast(["menu", "orders"], "Jo"),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(await store.get("menu")).toEqual({ stock: 0 });
+    expect(await store.get("orders")).toEqual({ count: 1 });
+  });
+
+  test("supports viewer-scoped views without leaking across viewers in viewCache", async () => {
+    const dir = makeTempDir();
+    const store = new JsonDocumentStore(dir, [
+      {
+        name: "my-feed",
+        deps: ["ledger"],
+        viewerScoped: true,
+        compute({ ledger }, _params, ctx) {
+          const rows = (ledger as { rows: Array<{ owner: string; amount: number }> }).rows;
+          const id = ctx?.actor?.memberId;
+          return { rows: rows.filter((r) => r.owner === id), hasRole: Boolean(ctx?.roles?.has("books")) };
+        },
+      },
+    ]);
+
+    await store.create("ledger", {
+      rows: [
+        { owner: "alice", amount: 10 },
+        { owner: "bob", amount: 25 },
+      ],
+    });
+
+    const aliceView = await store.get("my-feed", {
+      actor: { memberId: "alice", isBdfl: false, isAgent: false, tokenHash: "a" },
+      roles: new Set(["books"]),
+    });
+    const bobView = await store.get("my-feed", {
+      actor: { memberId: "bob", isBdfl: false, isAgent: false, tokenHash: "b" },
+      roles: new Set(),
+    });
+
+    expect(aliceView).toEqual({ rows: [{ owner: "alice", amount: 10 }], hasRole: true });
+    expect(bobView).toEqual({ rows: [{ owner: "bob", amount: 25 }], hasRole: false });
   });
 });

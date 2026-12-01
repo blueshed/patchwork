@@ -1,11 +1,12 @@
 import pkg from "../../package.json";
 import { isJsonPatch, type JsonPatchOperation } from "./json-patch.ts";
 import { describeSchemasForMcp, type DocumentSchemas } from "./schema.ts";
-import type { JsonDocumentStore } from "./store.ts";
+import type { DocumentInfo, JsonDocumentStore } from "./store.ts";
 
 export interface McpContext {
   store: JsonDocumentStore;
   schemas?: DocumentSchemas;
+  listDocuments?: () => Promise<DocumentInfo[]>;
   readDocument?: (doc: string) => Promise<unknown>;
   createDocument?: (doc: string, data: unknown) => Promise<unknown>;
   patchDocument?: (doc: string, patch: JsonPatchOperation[]) => Promise<unknown>;
@@ -141,6 +142,10 @@ function toolText(value: unknown, isError = false) {
   };
 }
 
+async function listVisibleDocs(ctx: McpContext): Promise<DocumentInfo[]> {
+  return ctx.listDocuments ? ctx.listDocuments() : ctx.store.listInfo();
+}
+
 async function callTool(
   name: string,
   args: Record<string, unknown>,
@@ -148,7 +153,7 @@ async function callTool(
 ) {
   switch (name) {
     case "list_documents": {
-      const documents = (await ctx.store.listInfo()).map((d) => {
+      const documents = (await listVisibleDocs(ctx)).map((d) => {
         const schema = ctx.schemas?.[d.name];
         return schema ? { ...d, schema } : d;
       });
@@ -229,7 +234,12 @@ export async function handleMcpMessage(
         return ok(id, {});
 
       case "tools/list": {
-        const schemaNote = ctx.schemas ? describeSchemasForMcp(ctx.schemas) : "";
+        const allowedDocs = ctx.listDocuments
+          ? new Set((await ctx.listDocuments()).map((d) => d.name))
+          : undefined;
+        const schemaNote = ctx.schemas
+          ? describeSchemasForMcp(ctx.schemas, allowedDocs)
+          : "";
         const tools = schemaNote
           ? TOOLS.map((t) =>
               t.name === "patch_document"
@@ -267,7 +277,7 @@ export async function handleMcpMessage(
       }
 
       case "resources/list": {
-        const docs = await ctx.store.listInfo();
+        const docs = await listVisibleDocs(ctx);
         return ok(id, {
           resources: docs.map((info) => ({
             uri: `doc://${info.name}`,
@@ -350,9 +360,7 @@ export async function runStdioBridge(
             });
             if (res.status !== 202) {
               const text = await res.text();
-              if (text) {
-                write(`${text}\n`);
-              }
+              if (text) write(`${text}\n`);
             }
           } catch (error) {
             let id: string | number | null = null;

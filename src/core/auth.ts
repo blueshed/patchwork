@@ -1,25 +1,23 @@
+import {
+  isCapabilityActor,
+  matchesAccessRule,
+  type AccessContext,
+  type CapabilityScope,
+  type DocPolicies,
+} from "./access.ts";
 import { generateToken, hashesEqual, hashToken, sealToken } from "./crypto.ts";
 import { isRecord, type JsonPatchOperation } from "./json-patch.ts";
 
 export {
-  AUTH_COOKIE_MAX_AGE,
-  AUTH_COOKIE_NAME,
-  buildAuthCookie,
-  buildClearAuthCookie,
-  deriveSealKey,
-  extractRequestToken,
-  generateToken,
-  hashesEqual,
-  hashToken,
-  parseCookie,
-  sealToken,
-  unsealToken,
-} from "./crypto.ts";
+  isCapabilityActor, matchesAccessRule, resolveActorRoles, resolveCapabilityActor,
+  type AccessContext, type AccessRule, type CapabilityScope, type DocPolicies, type DocPolicy, type RolesSource,
+} from "./access.ts";
 export {
-  collectPresence,
-  projectMembersForActor,
-  type PresenceSnapshot,
-} from "./presence.ts";
+  AUTH_COOKIE_MAX_AGE, AUTH_COOKIE_NAME, buildAuthCookie, buildClearAuthCookie,
+  deriveSealKey, extractRequestToken, generateToken, hashesEqual, hashToken,
+  parseCookie, sealToken, unsealToken,
+} from "./crypto.ts";
+export { collectPresence, projectMembersForActor, type PresenceSnapshot } from "./presence.ts";
 
 export const MEMBERS_DOC = "members";
 export const MAX_AGENT_LINKS = 10;
@@ -55,6 +53,7 @@ export interface Actor {
   agentId?: string;
   agentLabel?: string;
   tokenHash: string;
+  capability?: CapabilityScope;
 }
 
 export type WriteIntent =
@@ -68,66 +67,31 @@ export type WriteIntent =
   | { kind: "create-agent"; label: string }
   | { kind: "revoke-agent"; agentId: string };
 
-export type AccessRule = "all" | "bdfl" | string[];
-
-export interface DocPolicy {
-  read?: AccessRule;
-  write?: AccessRule;
-}
-
-export type DocPolicies = Record<string, DocPolicy>;
-
-export type GroupAction = Exclude<
-  WriteIntent,
-  { kind: "doc-create" } | { kind: "doc-patch" }
->;
+export type GroupAction = Exclude<WriteIntent, { kind: "doc-create" } | { kind: "doc-patch" }>;
 
 export interface GroupActionResult {
   next: MembersDocument;
   id?: string;
   link?: string;
-  revokeSockets?: {
-    memberId?: string;
-    tokenHash?: string;
-    reason: string;
-  };
-}
-
-function matchesAccessRule(
-  rule: AccessRule | undefined,
-  memberId: string,
-  isBdfl: boolean,
-): boolean {
-  if (!rule || rule === "all") return true;
-  if (rule === "bdfl") return isBdfl;
-  return isBdfl || rule.includes(memberId);
+  revokeSockets?: { memberId?: string; tokenHash?: string; reason: string };
 }
 
 export function createInitialMembersDoc(): MembersDocument {
-  return {
-    members: [{ id: "bdfl", name: "BDFL", invitedBy: null }],
-    agents: [],
-    revokedNotes: {},
-  };
+  return { members: [{ id: "bdfl", name: "BDFL", invitedBy: null }], agents: [], revokedNotes: {} };
 }
 
 export function findBdfl(doc: MembersDocument): MemberRecord | undefined {
   return doc.members.find((m) => m.invitedBy === null);
 }
 
-export function resolveActor(
-  token: string,
-  doc: MembersDocument,
-  rootToken: string,
-): Actor | null {
+export function resolveActor(token: string, doc: MembersDocument, rootToken: string): Actor | null {
   if (!token) return null;
   const tokenHash = hashToken(token);
   const rootHash = hashToken(rootToken);
 
   if (hashesEqual(tokenHash, rootHash)) {
     const bdfl = findBdfl(doc);
-    if (!bdfl) return null;
-    return { memberId: bdfl.id, isBdfl: true, isAgent: false, tokenHash };
+    return bdfl ? { memberId: bdfl.id, isBdfl: true, isAgent: false, tokenHash } : null;
   }
 
   for (const member of doc.members) {
@@ -150,22 +114,31 @@ export function resolveActor(
       };
     }
   }
-
   return null;
 }
 
 export function authorizeRead(
   actor: Actor | null,
-  doc: MembersDocument,
+  doc: MembersDocument | null,
   targetDoc: string,
   policies?: DocPolicies,
+  ctx?: AccessContext,
 ): void {
+  const rule = policies?.[targetDoc]?.read;
+  if (rule === "public") return;
   if (!actor) throw new Error("Authentication required");
-  const actingMember = doc.members.find((m) => m.id === actor.memberId);
-  if (!actingMember) throw new Error("Member not found");
-  const bdfl = findBdfl(doc);
-  const actorIsBdfl = bdfl !== undefined && actingMember.id === bdfl.id;
-  if (!matchesAccessRule(policies?.[targetDoc]?.read, actingMember.id, actorIsBdfl)) {
+
+  if (isCapabilityActor(actor)) {
+    if (!matchesAccessRule(rule ?? "all", actor, { doc: targetDoc, ...ctx })) {
+      throw new Error(`Read access denied for "${targetDoc}"`);
+    }
+    return;
+  }
+
+  if (doc && !doc.members.some((m) => m.id === actor.memberId)) {
+    throw new Error("Member not found");
+  }
+  if (!matchesAccessRule(rule, actor, { doc: targetDoc, ...ctx })) {
     throw new Error(`Read access denied for "${targetDoc}"`);
   }
 }
@@ -173,22 +146,36 @@ export function authorizeRead(
 /** Single trust function that EVERY write in the system goes through. */
 export function authorizeWrite(
   actor: Actor | null,
-  doc: MembersDocument,
+  doc: MembersDocument | null,
   intent: WriteIntent,
   policies?: DocPolicies,
+  ctx?: AccessContext,
 ): void {
   if (!actor) throw new Error("Authentication required");
-  const actingMember = doc.members.find((m) => m.id === actor.memberId);
-  if (!actingMember) throw new Error("Member not found");
 
-  const bdfl = findBdfl(doc);
-  const actorIsBdfl = bdfl !== undefined && actingMember.id === bdfl.id;
+  if (isCapabilityActor(actor)) {
+    if (intent.kind !== "doc-patch") throw new Error("Capability link cannot perform this action");
+    if (intent.doc === MEMBERS_DOC) throw new Error("Group membership must be updated through member actions");
+    const writeRule = policies?.[intent.doc]?.write;
+    if (writeRule) {
+      if (!matchesAccessRule(writeRule, actor, { doc: intent.doc, ...ctx })) {
+        throw new Error(`Write access denied for "${intent.doc}"`);
+      }
+    } else if (actor.capability?.doc !== intent.doc) {
+      throw new Error(`Write access denied for "${intent.doc}"`);
+    }
+    return;
+  }
 
-  if (actingMember.readOnlyBy) {
+  const actingMember = doc?.members.find((m) => m.id === actor.memberId);
+  if (doc && !actingMember) throw new Error("Member not found");
+
+  const bdfl = doc ? findBdfl(doc) : undefined;
+  const actorIsBdfl = actingMember ? bdfl !== undefined && actingMember.id === bdfl.id : actor.isBdfl;
+
+  if (actingMember?.readOnlyBy) {
     throw new Error(
-      actingMember.readOnlyReason
-        ? `You are read-only: ${actingMember.readOnlyReason}`
-        : "You are read-only",
+      actingMember.readOnlyReason ? `You are read-only: ${actingMember.readOnlyReason}` : "You are read-only",
     );
   }
 
@@ -197,13 +184,14 @@ export function authorizeWrite(
       if (actor.isAgent) throw new Error("Agent links cannot change the group");
       throw new Error("Group membership must be updated through member actions");
     }
-    if (!matchesAccessRule(policies?.[intent.doc]?.write, actingMember.id, actorIsBdfl)) {
+    if (!matchesAccessRule(policies?.[intent.doc]?.write, actor, { doc: intent.doc, ...ctx })) {
       throw new Error(`Write access denied for "${intent.doc}"`);
     }
     return;
   }
 
   if (actor.isAgent) throw new Error("Agent links cannot change the group");
+  if (!doc || !actingMember) throw new Error("Members document required");
 
   switch (intent.kind) {
     case "invite": {
@@ -249,9 +237,7 @@ export function authorizeWrite(
     case "replace-link": {
       const target = doc.members.find((m) => m.id === intent.targetId);
       if (!target) throw new Error("Member not found");
-      if (target.invitedBy === null) {
-        throw new Error("The BDFL link is ROOT_TOKEN and cannot be replaced here");
-      }
+      if (target.invitedBy === null) throw new Error("The BDFL link is ROOT_TOKEN and cannot be replaced here");
       if (!actorIsBdfl && target.id !== actingMember.id && target.invitedBy !== actingMember.id) {
         throw new Error("You can only replace your own link or links of people you invited");
       }
@@ -260,9 +246,7 @@ export function authorizeWrite(
     case "create-agent": {
       if (!intent.label.trim()) throw new Error("Agent label is required");
       const existingCount = doc.agents.filter((a) => a.memberId === actingMember.id).length;
-      if (existingCount >= MAX_AGENT_LINKS) {
-        throw new Error(`Maximum of ${MAX_AGENT_LINKS} agent links reached`);
-      }
+      if (existingCount >= MAX_AGENT_LINKS) throw new Error(`Maximum of ${MAX_AGENT_LINKS} agent links reached`);
       return;
     }
     case "revoke-agent": {

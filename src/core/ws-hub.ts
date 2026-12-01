@@ -1,34 +1,35 @@
 import {
-  authorizeRead,
-  authorizeWrite,
   collectPresence,
   hashesEqual,
   MEMBERS_DOC,
   projectMembersForActor,
   type Actor,
-  type DocPolicies,
   type MembersDocument,
   type PresenceSnapshot,
 } from "./auth.ts";
+import type { DocAccess } from "./doc-access.ts";
 import { diffJson, isJsonPatch, isRecord } from "./json-patch.ts";
-import { validatePatchWithSchema, type DocumentSchemas } from "./schema.ts";
 import { parseDocTarget, type JsonDocumentStore } from "./store.ts";
+
+export interface ProjectedEntry {
+  baseName: string;
+  lastValue?: unknown;
+}
 
 export interface WsData {
   actor: Actor | null;
   subscribedMembers: boolean;
   lastMembersView?: Record<string, unknown>;
-  queryViews: Map<string, { baseName: string; lastValue?: unknown }>;
+  sharedDocs: Set<string>;
+  projectedDocs: Map<string, ProjectedEntry>;
 }
 
 export interface WsHubOptions {
   store: JsonDocumentStore;
   rootToken: string | null;
   sealKey: Buffer | null;
-  docPolicies?: DocPolicies;
-  schemas?: DocumentSchemas;
   getMembersDoc: () => Promise<MembersDocument>;
-  recordActivity: (actor: Actor | null, doc: string, summary: string) => Promise<void>;
+  access: DocAccess;
 }
 
 const topicFor = (doc: string) => `doc:${doc}`;
@@ -38,7 +39,7 @@ function sendError(ws: Bun.ServerWebSocket<WsData>, error: string, doc?: string)
 }
 
 export function createWsHub(options: WsHubOptions) {
-  const { store, rootToken, sealKey, docPolicies, schemas, getMembersDoc, recordActivity } = options;
+  const { store, rootToken, sealKey, getMembersDoc, access } = options;
   const activeSockets = new Set<Bun.ServerWebSocket<WsData>>();
   let membersViewRev = 0;
 
@@ -52,7 +53,7 @@ export function createWsHub(options: WsHubOptions) {
     const rev = membersViewRev;
     for (const ws of [...activeSockets]) {
       const actor = ws.data.actor;
-      if (!ws.data.subscribedMembers || !actor) continue;
+      if (!ws.data.subscribedMembers || !actor || actor.capability) continue;
       const stillActive =
         (actor.isBdfl && !actor.isAgent) ||
         doc.members.some((m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash)) ||
@@ -65,6 +66,76 @@ export function createWsHub(options: WsHubOptions) {
       ws.data.lastMembersView = nextView;
       if (delta.length > 0 && activeSockets.has(ws)) {
         ws.send(JSON.stringify({ type: "patch", doc: MEMBERS_DOC, rev, patch: delta }));
+      }
+    }
+  }
+
+  async function syncProjectedEntry(
+    ws: Bun.ServerWebSocket<WsData>,
+    target: string,
+    entry: ProjectedEntry,
+    rev: number,
+  ): Promise<void> {
+    if (!activeSockets.has(ws) || ws.data.projectedDocs.get(target) !== entry) return;
+    try {
+      const nextVal = await access.readDocument(ws.data.actor, target);
+      if (!activeSockets.has(ws) || ws.data.projectedDocs.get(target) !== entry) return;
+      const delta =
+        entry.lastValue !== undefined
+          ? diffJson(entry.lastValue, nextVal)
+          : [{ op: "replace" as const, path: "", value: nextVal }];
+      entry.lastValue = nextVal;
+      if (delta.length > 0) {
+        ws.send(JSON.stringify({ type: "patch", doc: target, rev, patch: delta }));
+      }
+    } catch (error) {
+      ws.data.projectedDocs.delete(target);
+      if (activeSockets.has(ws)) {
+        const reason = error instanceof Error ? error.message : `Read access revoked for "${entry.baseName}"`;
+        ws.send(JSON.stringify({ type: "revoked-doc", doc: target, reason }));
+      }
+    }
+  }
+
+  /**
+   * Re-checks all active subscriptions after a role or membership change:
+   * - Revokes and unsubscribes any doc/view the socket can no longer read.
+   * - Pushes fresh per-socket deltas for projected docs whose rows or affordances changed.
+   */
+  async function revalidateSubscriptionsOnRoleChange(): Promise<void> {
+    const membersDoc = rootToken ? await getMembersDoc() : null;
+    for (const ws of [...activeSockets]) {
+      if (!activeSockets.has(ws)) continue;
+      const roles = await access.resolveRoles(ws.data.actor);
+
+      for (const target of [...ws.data.sharedDocs]) {
+        const base = parseDocTarget(target).name;
+        if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
+          ws.unsubscribe(topicFor(target));
+          ws.data.sharedDocs.delete(target);
+          if (activeSockets.has(ws)) {
+            ws.send(JSON.stringify({
+              type: "revoked-doc",
+              doc: target,
+              reason: `Read access revoked for "${base}"`,
+            }));
+          }
+        }
+      }
+
+      for (const [target, entry] of [...ws.data.projectedDocs]) {
+        if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
+          ws.data.projectedDocs.delete(target);
+          if (activeSockets.has(ws)) {
+            ws.send(JSON.stringify({
+              type: "revoked-doc",
+              doc: target,
+              reason: `Read access revoked for "${entry.baseName}"`,
+            }));
+          }
+        } else {
+          await syncProjectedEntry(ws, target, entry, store.getRevision(entry.baseName));
+        }
       }
     }
   }
@@ -84,7 +155,7 @@ export function createWsHub(options: WsHubOptions) {
 
   function open(ws: Bun.ServerWebSocket<WsData>): void {
     activeSockets.add(ws);
-    if (rootToken && ws.data.actor) {
+    if (rootToken && ws.data.actor && !ws.data.actor.capability) {
       membersViewRev += 1;
       void broadcastMembersView();
     }
@@ -92,7 +163,7 @@ export function createWsHub(options: WsHubOptions) {
 
   function close(ws: Bun.ServerWebSocket<WsData>): void {
     activeSockets.delete(ws);
-    if (rootToken && ws.data.actor) {
+    if (rootToken && ws.data.actor && !ws.data.actor.capability) {
       membersViewRev += 1;
       void broadcastMembersView();
     }
@@ -128,7 +199,7 @@ export function createWsHub(options: WsHubOptions) {
         try {
           const target = parseDocTarget(doc);
           if (target.name === MEMBERS_DOC) {
-            if (!rootToken || !sealKey || !ws.data.actor) return;
+            if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
             const currentRev = membersViewRev;
             const projected = projectMembersForActor(
               await getMembersDoc(),
@@ -149,14 +220,11 @@ export function createWsHub(options: WsHubOptions) {
             return;
           }
 
-          if (rootToken && docPolicies) {
-            authorizeRead(ws.data.actor, await getMembersDoc(), target.name, docPolicies);
-          }
+          const current = await access.readDocument(ws.data.actor, doc);
+          const currentRev = store.getRevision(target.name);
 
-          if (store.isParameterizedView(target.name)) {
-            const current = await store.get(doc);
-            const currentRev = store.getRevision(target.name);
-            ws.data.queryViews.set(doc, { baseName: target.name, lastValue: current });
+          if (access.needsPerSocketProjection(doc)) {
+            ws.data.projectedDocs.set(doc, { baseName: target.name, lastValue: current });
             if (typeof parsed.rev === "number" && parsed.rev === currentRev) return;
             ws.send(JSON.stringify({
               type: "patch",
@@ -167,8 +235,7 @@ export function createWsHub(options: WsHubOptions) {
             return;
           }
 
-          const current = await store.get(doc);
-          const currentRev = store.getRevision(doc);
+          ws.data.sharedDocs.add(doc);
           ws.subscribe(topicFor(doc));
           if (typeof parsed.rev === "number" && parsed.rev === currentRev) return;
           ws.send(JSON.stringify({
@@ -187,9 +254,10 @@ export function createWsHub(options: WsHubOptions) {
         if (doc === MEMBERS_DOC) {
           ws.data.subscribedMembers = false;
           ws.data.lastMembersView = undefined;
-        } else if (ws.data.queryViews.has(doc)) {
-          ws.data.queryViews.delete(doc);
+        } else if (ws.data.projectedDocs.has(doc)) {
+          ws.data.projectedDocs.delete(doc);
         } else {
+          ws.data.sharedDocs.delete(doc);
           ws.unsubscribe(topicFor(doc));
         }
         return;
@@ -201,22 +269,7 @@ export function createWsHub(options: WsHubOptions) {
           return;
         }
         try {
-          const membersDoc = rootToken ? await getMembersDoc() : null;
-          if (rootToken && membersDoc) {
-            authorizeWrite(ws.data.actor, membersDoc, { kind: "doc-patch", doc, patch: parsed.patch }, docPolicies);
-          } else if (doc === MEMBERS_DOC) {
-            throw new Error("Set ROOT_TOKEN to enable member management");
-          }
-          const schema = schemas?.[doc];
-          if (schema) {
-            validatePatchWithSchema(doc, schema, parsed.patch, rootToken ? ws.data.actor : undefined, membersDoc);
-          }
-          await store.patch(doc, parsed.patch);
-          await recordActivity(
-            ws.data.actor,
-            doc,
-            `patched ${doc} (${parsed.patch.length} op${parsed.patch.length === 1 ? "" : "s"})`,
-          );
+          await access.patchDocument(ws.data.actor, doc, parsed.patch);
         } catch (error) {
           sendError(ws, error instanceof Error ? error.message : "Failed to apply JSON Patch", doc);
         }
@@ -233,32 +286,23 @@ export function createWsHub(options: WsHubOptions) {
       if (doc === MEMBERS_DOC) {
         membersViewRev += 1;
         void broadcastMembersView(value as MembersDocument);
+        void revalidateSubscriptionsOnRoleChange();
         return;
       }
 
-      if (store.isParameterizedView(doc)) {
+      if (access.needsPerSocketProjection(doc)) {
         for (const ws of [...activeSockets]) {
-          for (const [target, entry] of ws.data.queryViews) {
-            if (entry.baseName !== doc) continue;
-            void store
-              .get(target)
-              .then((nextVal) => {
-                const delta =
-                  entry.lastValue !== undefined
-                    ? diffJson(entry.lastValue, nextVal)
-                    : [{ op: "replace" as const, path: "", value: nextVal }];
-                entry.lastValue = nextVal;
-                if (delta.length > 0 && activeSockets.has(ws)) {
-                  ws.send(JSON.stringify({ type: "patch", doc: target, rev, patch: delta }));
-                }
-              })
-              .catch(() => undefined);
+          for (const [target, entry] of [...ws.data.projectedDocs]) {
+            if (entry.baseName === doc) void syncProjectedEntry(ws, target, entry, rev);
           }
         }
-        return;
+      } else {
+        publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, patch }));
       }
 
-      publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, patch }));
+      if (access.rolesSource && doc === access.rolesSource.doc) {
+        void revalidateSubscriptionsOnRoleChange();
+      }
     });
   }
 

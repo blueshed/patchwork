@@ -5,7 +5,8 @@ Build small, live multiplayer web apps with plain JSON files and native Web Comp
 - **No React, no build config, no database setup.** Your data lives in `data/*.json`.
 - **Live for everyone.** When one person clicks a checkbox, every open browser tab updates right away.
 - **Built for AI agents too.** Claude, Cursor, or any MCP client can read and edit the same live documents.
-- **Private when you want it.** Leave it open for quick demos, or set one secret (`ROOT_TOKEN`) to turn on passwordless invite links.
+- **Rules in one place.** Declare fields, roles, state transitions, server-filled values, and cross-document stock/balance effects once — enforced across SSR, WebSockets, and MCP.
+- **Private when you want it.** Leave it open for quick demos, or set one secret (`ROOT_TOKEN`) to turn on passwordless invite links, strict roles, and single-item capability links.
 
 ## Try It in 30 Seconds
 
@@ -47,21 +48,22 @@ Every edit — from a browser click or an AI agent — follows the same short pa
                         ├──► Small JSON Patch ──► Server checks schema & rules
   AI agent (MCP)      ──┘                                   │
                                                             ▼
-                                               Saves to data/*.json
+                                          Atomic save to data/*.json
                                                             │
                                                             ▼
-                                        Sends tiny update over 1 WebSocket
+                                     Sends tiny update over 1 WebSocket
                                                             │
                                                             ▼
-                                    Every open tab updates only what changed
+                                   Every open tab updates only what changed
 ```
 
 ### Why It Feels Simple
 
 - **HTML holds the live state.** The server writes your JSON directly onto HTML attributes and slotted child elements. You can inspect live app state in browser DevTools.
 - **Web Components only draw the UI.** Each component uses a small HTML `<template>` and updates when its attributes or slotted children change.
-- **Items use stable IDs.** Checklist items are keyed by `id` (not array positions), so two people can tick, add, and reorder items at the same time without stepping on each other.
-- **One schema rules everything.** Each document declares its allowed fields and collections in `src/app/views.ts`. Unknown fields are blocked before anything is saved, and AI agents automatically see every valid path.
+- **Items use stable IDs.** Collection items are keyed by `id` (not array positions), so two people can tick, add, and reorder items at the same time without stepping on each other.
+- **One schema rules everything.** Each document declares its fields, collections, server-filled values (`sequence`, `secret`, `actor`, `copy`, `product`, `sum`), state transitions (`moves`), immutability (`immutable`, `editableWhen`), and atomic cross-document effects (`NumericEffect`). Unknown fields and illegal moves are refused before anything is saved.
+- **UI buttons stay in sync with rules.** For rule-bearing documents, the server automatically projects viewer-specific affordances (`allowedMoves`, `canRemove`, `editableFields`, `canAdd*`) onto Light DOM attributes — never saved to disk — so components hide disallowed controls without copying role checks.
 - **Safe by default.** Every `on*` event attribute, `style`, `srcdoc`, and unsafe tag is refused across WebSockets, MCP, and server HTML rendering.
 
 ---
@@ -73,13 +75,13 @@ All reusable runtime code lives in `src/core/`. Your app lives in `data/` and `s
 To add a new feature:
 
 1. **Add a JSON file** in `data/<name>.json`.
-2. **Declare its fields** in `APP_SCHEMAS` inside `src/app/views.ts` (optional, recommended).
+2. **Declare its fields and rules** in `APP_SCHEMAS` inside `src/app/views.ts` (optional, recommended).
 3. **Add a Web Component** in `src/app/components/<tag-name>.ts` and import it in `src/app/client.ts`.
 4. **Place it on the page** by adding `{ "tag": "<tag-name>", "ref": "doc://<name>" }` to `data/workspace.json` (or to another page file served at `/p/<page>`).
 
 ---
 
-## Private Spaces (Optional Link Sign-In)
+## Private Spaces, Roles & Capability Links
 
 By default (`ROOT_TOKEN` unset), anyone who can reach the server can use the app.
 
@@ -93,7 +95,10 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 
 - **No passwords.** Opening a personal link sets a year-long `HttpOnly` cookie and redirects to `/`.
 - **Invite by name.** Click the top-right Members button to invite friends, see who is online right now, replace lost links, or make someone read-only with a reason.
-- **Agent links.** Each member can create up to 10 labelled links for AI agents. Agent links can read and edit documents as that member, cannot change group membership, and can be revoked anytime.
+- **Strict roles & parties.** Point `rolesSource` at any document (like `staff.json`) and use `{ role: "kitchen" }`, `{ party: "supplier" }`, `"bdfl"`, `"all"`, `"public"`, or `{ any: [...] }` in schemas and views. Role and party rules are strictly checked — even the BDFL cannot silently bypass someone else's role or party rule.
+- **Live permission changes.** Removing a member's role immediately revokes their open WebSocket subscriptions (`revoked-doc`) and updates their projected affordances live. Workspace cards and MCP tool/document listings also hide anything the caller cannot read.
+- **Single-item capability links.** Mark a secret field with `capabilityField` (e.g. an order's random `code`) so a visitor with `?code=<secret>` or `x-capability-code` can view and act (`"holder"`) on that one item over HTTP and WebSocket — without seeing anything else.
+- **Agent links.** Each member can create up to 10 labelled links for AI agents. Agent links inherit that member's roles and read/write permissions, cannot change group membership, and can be revoked anytime.
 - **Secrets stay safe.** `ROOT_TOKEN` is never saved to disk. Member and agent links are stored in `data/members.json` (gitignored) as SHA-256 hashes plus encrypted copies that only the right viewer can see.
 
 ---
@@ -116,10 +121,10 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /` | Server-rendered `workspace` page |
-| `GET /p/:page` | Server-rendered page for any other document in `data/` |
-| `GET /ws` | Single multiplexed WebSocket per tab (subscribe, unsubscribe, patch, ping/pong) |
-| `POST /mcp` | Streamable HTTP MCP server (`list_documents`, `get_document`, `create_document`, `patch_document`, `doc://` resources) |
+| `GET /` | Server-rendered `workspace` page (cards filtered by caller read access) |
+| `GET /p/:page` | Server-rendered page for any other document or view (supports `?code=` capability links) |
+| `GET /ws` | Single multiplexed WebSocket per tab (subscribe, unsubscribe, patch, ping/pong, `?code=`) |
+| `POST /mcp` | Streamable HTTP MCP server (`list_documents`, `get_document`, `create_document`, `patch_document`, `doc://` resources — filtered by caller read access) |
 | `GET /health` | Health check returning `{ ok, auth, uptime }` |
 | `GET /auth/:token` | Sign in with a personal or agent link |
 | `POST /auth/action` | Group actions (invite, read-only, remove, replace link, agent links) |
@@ -142,10 +147,11 @@ Server to client:
 ```json
 { "type": "patch", "doc": "checklist", "rev": 2, "patch": [{ "op": "replace", "path": "/items/a/done", "value": true }] }
 { "type": "pong" }
+{ "type": "revoked-doc", "doc": "till", "reason": "Read access revoked for \"till\"" }
 { "type": "error", "doc": "summary", "error": "Document \"summary\" is a read-only derived view" }
 ```
 
-If a client subscribes with the same `rev` already stamped on its SSR HTML (`data-rev`), the server skips sending a duplicate snapshot and only sends live changes.
+If a client subscribes with the same `rev` already stamped on its SSR HTML (`data-rev`), the server skips sending a duplicate snapshot and only sends live changes. Read-only view components can dispatch `doc-patch` with `{ doc: "<backing-doc>", patch }` to patch an underlying document.
 
 ### MCP Quick Example
 
@@ -188,10 +194,16 @@ data/                         # Your live JSON documents
   workspace.json              # Page layout linking cards with doc:// refs
 src/
   server.ts                   # Thin entrypoint wiring src/app/ into src/core/
-  core/                       # Reusable runtime (zero imports from src/app/)
+  core/                       # Reusable runtime (zero imports from src/app/, every file <= 400 lines)
     json-patch.ts             # RFC 6902 patch & diff helpers
-    schema.ts                 # Declarative schemas: patch checks, validation, trust, MCP docs
-    store.ts                  # Atomic file store + derived & query views
+    access.ts                 # Strict access rules, RolesSource, capability actors
+    schema-types.ts           # Declarative schema & rule type definitions
+    schema.ts                 # Structural validation, policies, filtered MCP descriptions
+    affordances.ts            # Viewer-specific UI affordances (allowedMoves, canRemove, editableFields, canAdd*)
+    rules-effects.ts          # Server fills (sequence/secret/actor/copy/product/sum) & cross-doc numeric effects
+    rules-eval.ts             # Pre-apply stateful rule engine & row/affordance projection
+    store.ts                  # Atomic file store, multi-doc transactions, derived/query/viewer-scoped views
+    doc-access.ts             # Unified auth, read/write, transaction, and workspace filtering pipeline
     activity.ts               # Append-only audit log + live `activity` view
     auth.ts                   # Trust rules & group actions
     crypto.ts                 # Tokens, SHA-256, AES-GCM sealing, cookies
@@ -199,14 +211,14 @@ src/
     rate-limit.ts             # Optional IP failure rate limiter
     auth-routes.ts            # /auth/* HTTP handlers & Origin check
     ssr.ts                    # Light DOM server rendering
-    ws-hub.ts                 # Multiplexed /ws hub
+    ws-hub.ts                 # Multiplexed /ws hub, per-socket projections, live role revocation
     mcp.ts                    # /mcp HTTP endpoint + stdio bridge
     server.ts                 # createAppServer()
     client/
       template.ts             # Reusable <template> helper
       dom-attrs.ts            # Safe attribute & doc:// ref helpers
       dom-patch.ts            # RFC 6902 patch -> Light DOM applier (arrays & keyed maps)
-      dom-sync.ts             # Single-socket browser sync & MutationObserver
+      dom-sync.ts             # Single-socket browser sync, backing-doc patches, ?code= forwarding
       icons.ts                # Offline Lucide icon library for Web Awesome
       members-card.ts         # <members-card> modal
       member-row.ts           # <member-row> slotted item

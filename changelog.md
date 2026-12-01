@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.0] - 2026-12-01
+
+### Added
+- **Strict roles, parties, and capability actors (`src/core/access.ts`, `src/core/auth.ts`, `src/core/activity.ts`):** Extended `AccessRule` with `"public"`, `"holder"`, `{ role }`, `{ party }`, and `{ any }`, plus dynamic `RolesSource` resolution from any document and narrow single-item `CapabilityScope` actors (`?code=` / `x-capability-code`, `"holder"` activity kind). Role and party rules are strictly evaluated with no implicit BDFL bypass.
+- **Deadlock-free multi-document transactions & viewer-scoped views (`src/core/store.ts`):** Added `store.transaction(docNames, fn)` acquiring per-document locks in sorted name order, validating all staged documents before writing any file, and emitting minimal `diffJson` patches atomically. Extended `ViewDefinition` with `viewerScoped`, `read`, `capability`, and `(actor, roles)` context passed to `compute`.
+- **Extended declarative schemas & pre-apply stateful rule engine (`src/core/schema-types.ts`, `src/core/schema.ts`, `src/core/rules-effects.ts`, `src/core/rules-eval.ts`):** Added server-filled fields (`initial`, `sequence`, `secret`, `actor`, cross-doc `copy`, `product`, `sum`) with refusal if supplied by the caller; state-machine `moves` with monotonic `stampField`; `immutable` and state-gated `editableWhen` fields; `nested` collections with immutability; collection `add`/`remove`/`readItem`/`capabilityField`; and atomic cross-document `NumericEffect`s with duplicate-line delta aggregation and templated error messages.
+- **Automatic projected UI affordances (`src/core/affordances.ts`):** Automatically projects viewer-specific scalar Light DOM attributes (`allowedMoves`, `canRemove`, `editableFields`, `canAdd*`) onto read snapshots from declared rules — never persisted to disk — so Web Components can hide disallowed controls without duplicating role logic.
+- **Unified read/patch pipeline, workspace SSR card filtering, and permission-filtered MCP (`src/core/doc-access.ts`, `src/core/server.ts`, `src/core/mcp.ts`, `src/core/client/dom-sync.ts`):** Unified auth, row projection, affordances, and multi-doc rule transactions across HTTP SSR, `/ws`, and `/mcp`; filtered workspace cards and MCP `list_documents` / `resources/list` / `tools/list` by caller read permissions; added `detail.doc` backing-document patching and `?code=` forwarding to `dom-sync.ts`.
+- **Live WebSocket subscription revocation & per-socket delta sync (`src/core/ws-hub.ts`):** Generalized per-socket delta projection for parameterized views, viewer-scoped views, and row/affordance-projected documents. When `rolesSource.doc` or `members` changes, open sockets that lost read access are immediately unsubscribed with `{ type: "revoked-doc", doc, reason }`, while remaining projected subscriptions receive live affordance/row diffs.
+- **Co-located story tests (`src/core/access.test.ts`, `src/core/rules.test.ts`, plus extensions to `store.test.ts`, `ws-hub.test.ts`, `mcp.test.ts`):** Added end-to-end coverage for concurrent multi-doc transactions, strict role/party rules, capability links, stateful rules, live WS revocation, projected affordances, and filtered MCP discovery (46 passing tests across 12 files; every file in `src/core/` ≤ 400 lines).
+
 ## [0.12.0] - 2026-12-01
 
 ### Security

@@ -1,0 +1,339 @@
+import {
+  isCapabilityActor,
+  matchesAccessRule,
+  resolveActorRoles,
+  resolveCapabilityActor,
+  type DocPolicies,
+  type RolesSource,
+} from "./access.ts";
+import {
+  authorizeRead,
+  authorizeWrite,
+  extractRequestToken,
+  MEMBERS_DOC,
+  projectMembersForActor,
+  resolveActor,
+  type Actor,
+  type MembersDocument,
+  type PresenceSnapshot,
+} from "./auth.ts";
+import { isRecord, type JsonPatchOperation } from "./json-patch.ts";
+import { collectRuleDocs } from "./rules-effects.ts";
+import {
+  evaluateSchemaPatch,
+  projectDocumentForActor,
+  schemaNeedsPerSocketProjection,
+} from "./rules-eval.ts";
+import {
+  hasStatefulRules,
+  validatePatchWithSchema,
+  type DocumentSchemas,
+} from "./schema.ts";
+import {
+  parseDocTarget,
+  type DocumentInfo,
+  type JsonDocumentStore,
+} from "./store.ts";
+
+export interface DocAccessOptions {
+  store: JsonDocumentStore;
+  rootToken: string | null;
+  sealKey: Buffer | null;
+  docPolicies?: DocPolicies;
+  schemas?: DocumentSchemas;
+  rolesSource?: RolesSource;
+  getMembersDoc: () => Promise<MembersDocument>;
+  collectPresence: () => PresenceSnapshot;
+  recordActivity: (actor: Actor | null, doc: string, summary: string) => Promise<void>;
+}
+
+export function extractCapabilityCode(req: Request): string | null {
+  const header = req.headers.get("x-capability-code");
+  if (header && header.trim()) return header.trim();
+  const url = new URL(req.url);
+  const query = url.searchParams.get("code");
+  return query && query.trim() ? query.trim() : null;
+}
+
+export function createDocAccess(options: DocAccessOptions) {
+  const {
+    store,
+    rootToken,
+    sealKey,
+    docPolicies,
+    schemas,
+    rolesSource,
+    getMembersDoc,
+    collectPresence,
+    recordActivity,
+  } = options;
+
+  const capabilityDocNames: string[] = [];
+  if (schemas) {
+    for (const [docName, schema] of Object.entries(schemas)) {
+      if (Object.values(schema.collections ?? {}).some((c) => Boolean(c.capabilityField))) {
+        capabilityDocNames.push(docName);
+      }
+    }
+  }
+
+  async function resolveCapability(code: string | null): Promise<Actor | null> {
+    if (!code || capabilityDocNames.length === 0 || !schemas) return null;
+    const docs: Record<string, unknown> = {};
+    for (const docName of capabilityDocNames) {
+      try {
+        docs[docName] = await store.get(docName);
+      } catch {
+        // Ignore missing doc
+      }
+    }
+    return resolveCapabilityActor(code, schemas, docs);
+  }
+
+  async function authenticateRequest(req: Request): Promise<Actor | null> {
+    if (rootToken) {
+      const token = extractRequestToken(req);
+      if (token) {
+        const actor = resolveActor(token, await getMembersDoc(), rootToken);
+        if (actor) return actor;
+      }
+    }
+    const code = extractCapabilityCode(req);
+    if (code) return resolveCapability(code);
+    return null;
+  }
+
+  async function resolveRoles(actor: Actor | null): Promise<Set<string>> {
+    if (!actor || isCapabilityActor(actor) || !rolesSource) return new Set();
+    try {
+      const rolesDoc = await store.get(rolesSource.doc);
+      return resolveActorRoles(actor, rolesDoc, rolesSource);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function canRead(
+    actor: Actor | null,
+    target: string,
+    membersDoc: MembersDocument | null,
+    roles?: ReadonlySet<string>,
+  ): boolean {
+    const base = parseDocTarget(target).name;
+    if (base === MEMBERS_DOC) {
+      return Boolean(rootToken && sealKey && actor && !isCapabilityActor(actor));
+    }
+
+    const viewDef = store.getViewDefinition(base);
+    const rule = viewDef?.read ?? docPolicies?.[base]?.read;
+
+    if (isCapabilityActor(actor)) {
+      const capDoc = actor!.capability!.doc;
+      if (viewDef) {
+        if (!viewDef.capability || !viewDef.deps.includes(capDoc)) return false;
+        return rule ? matchesAccessRule(rule, actor, { doc: capDoc, roles }) : true;
+      }
+      if (rule) return matchesAccessRule(rule, actor, { doc: base, roles });
+      return capDoc === base;
+    }
+
+    if (!rootToken) return true;
+    if (rule === "public") return true;
+    if (!actor) return false;
+    if (membersDoc && !membersDoc.members.some((m) => m.id === actor.memberId)) {
+      return false;
+    }
+    if (viewDef?.read) {
+      return matchesAccessRule(viewDef.read, actor, { doc: base, roles });
+    }
+    try {
+      authorizeRead(actor, membersDoc, base, docPolicies, { doc: base, roles });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function assertCanRead(
+    actor: Actor | null,
+    target: string,
+    membersDoc: MembersDocument | null,
+    roles?: ReadonlySet<string>,
+  ): void {
+    if (!canRead(actor, target, membersDoc, roles)) {
+      const base = parseDocTarget(target).name;
+      throw new Error(`Read access denied for "${base}"`);
+    }
+  }
+
+  async function listReadableDocs(actor: Actor | null): Promise<DocumentInfo[]> {
+    const [infos, membersDoc, roles] = await Promise.all([
+      store.listInfo(),
+      rootToken ? getMembersDoc() : Promise.resolve(null),
+      resolveRoles(actor),
+    ]);
+    return infos.filter((info) => canRead(actor, info.name, membersDoc, roles));
+  }
+
+  function needsPerSocketProjection(target: string): boolean {
+    const base = parseDocTarget(target).name;
+    if (store.isParameterizedView(base) || store.isViewerScopedView(base)) return true;
+    if (rootToken || capabilityDocNames.length > 0) {
+      return schemaNeedsPerSocketProjection(schemas?.[base]);
+    }
+    return false;
+  }
+
+  async function readDocument(actor: Actor | null, target: string): Promise<unknown> {
+    const base = parseDocTarget(target).name;
+    if (base === MEMBERS_DOC) {
+      if (!rootToken || !sealKey) return { authEnabled: false };
+      if (!actor || isCapabilityActor(actor)) {
+        throw new Error(`Read access denied for "${MEMBERS_DOC}"`);
+      }
+      return projectMembersForActor(
+        await getMembersDoc(),
+        actor,
+        rootToken,
+        sealKey,
+        collectPresence(),
+      );
+    }
+
+    const [membersDoc, roles] = await Promise.all([
+      rootToken ? getMembersDoc() : Promise.resolve(null),
+      resolveRoles(actor),
+    ]);
+    assertCanRead(actor, target, membersDoc, roles);
+
+    const raw = await store.get(target, { actor, roles });
+    const schema = schemas?.[base];
+    if (schema && (rootToken || isCapabilityActor(actor))) {
+      return projectDocumentForActor(base, schema, raw, actor, roles);
+    }
+    return raw;
+  }
+
+  async function createDocument(actor: Actor | null, doc: string, data: unknown): Promise<unknown> {
+    const [membersDoc, roles] = await Promise.all([
+      rootToken ? getMembersDoc() : Promise.resolve(null),
+      resolveRoles(actor),
+    ]);
+    if (rootToken || isCapabilityActor(actor)) {
+      authorizeWrite(actor, membersDoc, { kind: "doc-create", doc }, docPolicies, { doc, roles });
+    } else if (doc === MEMBERS_DOC) {
+      throw new Error("Set ROOT_TOKEN to enable member management");
+    }
+    const created = await store.create(doc, data);
+    await recordActivity(actor, doc, `created ${doc}`);
+    return created;
+  }
+
+  async function patchDocument(
+    actor: Actor | null,
+    doc: string,
+    patch: JsonPatchOperation[],
+  ): Promise<unknown> {
+    const [membersDoc, roles] = await Promise.all([
+      rootToken ? getMembersDoc() : Promise.resolve(null),
+      resolveRoles(actor),
+    ]);
+    const enforceAuth = Boolean(rootToken || isCapabilityActor(actor));
+
+    if (enforceAuth) {
+      authorizeWrite(actor, membersDoc, { kind: "doc-patch", doc, patch }, docPolicies, {
+        doc,
+        roles,
+      });
+    } else if (doc === MEMBERS_DOC) {
+      throw new Error("Set ROOT_TOKEN to enable member management");
+    }
+
+    const schema = schemas?.[doc];
+    let updated: unknown;
+    if (schema && hasStatefulRules(schema)) {
+      const txDocs = collectRuleDocs(doc, schema);
+      updated = await store.transaction(txDocs, async (tx) => {
+        const snapshot: Record<string, unknown> = {};
+        for (const name of txDocs) snapshot[name] = await tx.get(name);
+        const { updatedDocs } = evaluateSchemaPatch({
+          docName: doc,
+          schema,
+          patch,
+          docs: snapshot,
+          actor: enforceAuth ? actor : undefined,
+          roles,
+          schemas,
+        });
+        for (const [name, nextVal] of Object.entries(updatedDocs)) {
+          tx.set(name, nextVal);
+        }
+        return updatedDocs[doc];
+      });
+    } else {
+      if (schema) {
+        validatePatchWithSchema(
+          doc,
+          schema,
+          patch,
+          enforceAuth ? actor : undefined,
+          membersDoc,
+          { doc, roles },
+        );
+      }
+      updated = await store.patch(doc, patch);
+    }
+
+    await recordActivity(
+      actor,
+      doc,
+      `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`,
+    );
+
+    return schema && enforceAuth
+      ? projectDocumentForActor(doc, schema, updated, actor, roles)
+      : updated;
+  }
+
+  /** Strips unreadable `doc://` cards from a workspace document before SSR delivery. */
+  function filterWorkspaceDoc(
+    workspaceDoc: unknown,
+    actor: Actor | null,
+    membersDoc: MembersDocument | null,
+    roles?: ReadonlySet<string>,
+  ): unknown {
+    if (!isRecord(workspaceDoc) || (!rootToken && !isCapabilityActor(actor))) return workspaceDoc;
+    const out: Record<string, unknown> = { ...workspaceDoc };
+    for (const [key, val] of Object.entries(out)) {
+      if (!Array.isArray(val)) continue;
+      const hasRefs = val.some(
+        (item) => isRecord(item) && typeof item.ref === "string" && item.ref.startsWith("doc://"),
+      );
+      if (!hasRefs) continue;
+      out[key] = val.filter((item) => {
+        if (!isRecord(item) || typeof item.ref !== "string" || !item.ref.startsWith("doc://")) {
+          return true;
+        }
+        const target = item.ref.slice("doc://".length);
+        return canRead(actor, target, membersDoc, roles);
+      });
+    }
+    return out;
+  }
+
+  return {
+    rolesSource,
+    authenticateRequest,
+    resolveRoles,
+    canRead,
+    assertCanRead,
+    listReadableDocs,
+    needsPerSocketProjection,
+    readDocument,
+    createDocument,
+    patchDocument,
+    filterWorkspaceDoc,
+  };
+}
+
+export type DocAccess = ReturnType<typeof createDocAccess>;

@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Actor } from "./auth.ts";
+import { isCapabilityActor, type Actor } from "./auth.ts";
 import type { JsonDocumentStore, ViewDefinition } from "./store.ts";
 
 export const ACTIVITY_DOC = "activity";
@@ -9,7 +9,7 @@ const MAX_ACTIVITY_ENTRIES = 50;
 export interface ActivityEntry {
   at: string;
   actor: string;
-  actorKind: "member" | "agent" | "open";
+  actorKind: "member" | "agent" | "holder" | "open";
   doc: string;
   summary: string;
 }
@@ -43,14 +43,22 @@ export function createActivityLog(dataDir: string): ActivityLog {
     doc: string,
     summary: string,
   ): Promise<void> {
+    const actorKind: ActivityEntry["actorKind"] = !actor
+      ? "open"
+      : isCapabilityActor(actor)
+        ? "holder"
+        : actor.isAgent
+          ? "agent"
+          : "member";
+
     const entry: ActivityEntry = {
       at: new Date().toISOString(),
-      actor: actor
-        ? actor.isAgent && actor.agentLabel
+      actor: !actor
+        ? "open"
+        : actor.isAgent && actor.agentLabel
           ? `${actor.memberId} (${actor.agentLabel})`
-          : actor.memberId
-        : "open",
-      actorKind: actor ? (actor.isAgent ? "agent" : "member") : "open",
+          : actor.memberId,
+      actorKind,
       doc,
       summary,
     };
@@ -58,9 +66,7 @@ export function createActivityLog(dataDir: string): ActivityLog {
     if (entries.length > MAX_ACTIVITY_ENTRIES) {
       entries.splice(0, entries.length - MAX_ACTIVITY_ENTRIES);
     }
-    await appendFile(logPath, `${JSON.stringify(entry)}\n`).catch(
-      () => undefined,
-    );
+    await appendFile(logPath, `${JSON.stringify(entry)}\n`).catch(() => undefined);
     await store.refreshView(ACTIVITY_DOC);
   }
 

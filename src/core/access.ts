@@ -1,0 +1,185 @@
+import { hashesEqual, hashToken } from "./crypto.ts";
+import { isRecord } from "./json-patch.ts";
+import type { Actor } from "./auth.ts";
+import type { DocumentSchemas } from "./schema-types.ts";
+
+export interface CapabilityScope {
+  doc: string;
+  collection: string;
+  itemId: string;
+  code: string;
+}
+
+export interface RolesSource {
+  /** Document storing role assignments (e.g. "staff"). */
+  doc: string;
+  /** Collection within that document (e.g. "jobs" or "assignments"). */
+  collection: string;
+  /** Field holding the member id (defaults to "memberId"; if omitted on keyed map, item key is used). */
+  memberField?: string;
+  /** Field holding a single role name (e.g. "job" or "role"). */
+  roleField?: string;
+  /** Optional field holding an array or comma-separated list of role names. */
+  rolesField?: string;
+}
+
+export type AccessRule =
+  | "public"
+  | "all"
+  | "bdfl"
+  | "holder"
+  | string[]
+  | { role: string }
+  | { party: string }
+  | { any: AccessRule[] };
+
+export interface AccessContext {
+  roles?: ReadonlySet<string>;
+  doc?: string;
+  collection?: string;
+  itemId?: string;
+  item?: Record<string, unknown>;
+}
+
+export interface DocPolicy {
+  read?: AccessRule;
+  write?: AccessRule;
+}
+
+export type DocPolicies = Record<string, DocPolicy>;
+
+export function isCapabilityActor(actor: Actor | null | undefined): boolean {
+  return Boolean(actor?.capability);
+}
+
+/**
+ * Evaluates an AccessRule strictly:
+ * - "public": anyone (including unauthenticated / capability holders)
+ * - "all": any signed-in member or agent (never capability holders)
+ * - "bdfl": only BDFL (never capability holders)
+ * - "holder": only a capability actor whose scope matches the target item
+ * - { role }: strict role membership (NO implicit BDFL bypass)
+ * - { party }: actor.memberId === item[party] (NO implicit BDFL bypass)
+ * - { any }: at least one sub-rule matches
+ * - string[]: memberId in list (or BDFL for legacy compatibility)
+ */
+export function matchesAccessRule(
+  rule: AccessRule | undefined,
+  actor: Actor | null,
+  ctx: AccessContext = {},
+): boolean {
+  if (!rule) return true;
+  if (rule === "public") return true;
+  if (!actor) return false;
+
+  const isCap = isCapabilityActor(actor);
+
+  if (rule === "holder") {
+    if (!actor.capability) return false;
+    if (ctx.doc && actor.capability.doc !== ctx.doc) return false;
+    if (ctx.collection && actor.capability.collection !== ctx.collection) return false;
+    if (ctx.itemId && actor.capability.itemId !== ctx.itemId) return false;
+    return true;
+  }
+
+  if (rule === "all") return !isCap;
+  if (rule === "bdfl") return !isCap && actor.isBdfl;
+
+  if (Array.isArray(rule)) {
+    return !isCap && (actor.isBdfl || rule.includes(actor.memberId));
+  }
+
+  if ("role" in rule) {
+    return !isCap && Boolean(ctx.roles?.has(rule.role));
+  }
+
+  if ("party" in rule) {
+    if (isCap || !ctx.item) return false;
+    const partyVal = ctx.item[rule.party];
+    return typeof partyVal === "string" && partyVal === actor.memberId;
+  }
+
+  if ("any" in rule) {
+    return rule.any.some((sub) => matchesAccessRule(sub, actor, ctx));
+  }
+
+  return false;
+}
+
+/** Reads the live set of role names held by an actor from a roles document. */
+export function resolveActorRoles(
+  actor: Actor | null,
+  rolesDoc: unknown,
+  source: RolesSource | undefined,
+): Set<string> {
+  const roles = new Set<string>();
+  if (!actor || isCapabilityActor(actor) || !source || !isRecord(rolesDoc)) {
+    return roles;
+  }
+  const colVal = rolesDoc[source.collection];
+  const entries: Array<[string, Record<string, unknown>]> = Array.isArray(colVal)
+    ? colVal.filter(isRecord).map((v, i) => [String(i), v])
+    : isRecord(colVal)
+      ? Object.entries(colVal).filter((e): e is [string, Record<string, unknown>] => isRecord(e[1]))
+      : [];
+
+  const memberField = source.memberField ?? "memberId";
+  const roleField = source.roleField ?? "role";
+  const rolesField = source.rolesField ?? "roles";
+
+  for (const [key, rec] of entries) {
+    const owner = typeof rec[memberField] === "string" ? rec[memberField] : key;
+    if (owner !== actor.memberId) continue;
+
+    const single = rec[roleField];
+    if (typeof single === "string" && single.trim()) {
+      roles.add(single.trim());
+    }
+    const multi = rec[rolesField];
+    if (Array.isArray(multi)) {
+      for (const r of multi) {
+        if (typeof r === "string" && r.trim()) roles.add(r.trim());
+      }
+    } else if (typeof multi === "string" && multi.trim()) {
+      for (const r of multi.split(",")) {
+        if (r.trim()) roles.add(r.trim());
+      }
+    }
+  }
+  return roles;
+}
+
+/** Resolves a secret capability code to a single item across schema-declared capability collections. */
+export function resolveCapabilityActor(
+  code: string,
+  schemas: DocumentSchemas | undefined,
+  docs: Record<string, unknown>,
+): Actor | null {
+  const trimmed = code.trim();
+  if (!trimmed || !schemas) return null;
+  const codeHash = hashToken(trimmed);
+
+  for (const [docName, schema] of Object.entries(schemas)) {
+    const doc = docs[docName];
+    if (!isRecord(doc) || !schema.collections) continue;
+    for (const [colName, col] of Object.entries(schema.collections)) {
+      if (!col.capabilityField) continue;
+      const colVal = doc[colName];
+      if (!isRecord(colVal)) continue;
+      for (const [itemId, item] of Object.entries(colVal)) {
+        if (!isRecord(item)) continue;
+        const raw = item[col.capabilityField];
+        if (typeof raw === "string" && raw && hashesEqual(hashToken(raw), codeHash)) {
+          return {
+            memberId: `holder:${docName}:${itemId}`,
+            isBdfl: false,
+            isAgent: false,
+            tokenHash: codeHash,
+            capability: { doc: docName, collection: colName, itemId, code: trimmed },
+          };
+        }
+      }
+    }
+  }
+  return null;
+}

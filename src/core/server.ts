@@ -1,28 +1,23 @@
 import type { HTMLBundle } from "bun";
 import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { DocPolicies, RolesSource } from "./access.ts";
 import { ACTIVITY_DOC, createActivityLog } from "./activity.ts";
 import {
-  authorizeRead,
-  authorizeWrite,
   createInitialMembersDoc,
   deriveSealKey,
-  extractRequestToken,
   MEMBERS_DOC,
-  projectMembersForActor,
-  resolveActor,
   type Actor,
-  type DocPolicies,
   type MembersDocument,
 } from "./auth.ts";
 import { createAuthRoutes, isSameOrigin, UNAUTHENTICATED_NOTE } from "./auth-routes.ts";
 import { parseDocRef } from "./client/dom-patch.ts";
+import { createDocAccess } from "./doc-access.ts";
 import { isRecord, VALID_DOC_NAME } from "./json-patch.ts";
 import { handleMcpMessage } from "./mcp.ts";
 import { createRateLimiter } from "./rate-limit.ts";
 import {
   policiesFromSchemas,
-  validatePatchWithSchema,
   validatorFromSchema,
   type DocumentSchemas,
 } from "./schema.ts";
@@ -49,6 +44,8 @@ export interface AppServerOptions {
   schemas?: DocumentSchemas;
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
+  /** Optional document/collection providing live role assignments for `{ role }` rules. */
+  rolesSource?: RolesSource;
   /** Non-empty string enables link auth; null/empty/unset runs open. */
   rootToken?: string | null;
   maxAuthFailuresPerMinute?: number;
@@ -137,21 +134,24 @@ export function createAppServer(options: AppServerOptions) {
     }
   }
 
-  async function authenticateRequest(req: Request): Promise<Actor | null> {
-    if (!rootToken) return null;
-    const token = extractRequestToken(req);
-    if (!token) return null;
-    return resolveActor(token, await getMembersDoc(), rootToken);
-  }
-
-  const wsHub = createWsHub({
+  const docAccess = createDocAccess({
     store,
     rootToken,
     sealKey,
     docPolicies,
     schemas,
+    rolesSource: options.rolesSource,
     getMembersDoc,
+    collectPresence: () => wsHub.collectPresence(),
     recordActivity,
+  });
+
+  const wsHub = createWsHub({
+    store,
+    rootToken,
+    sealKey,
+    getMembersDoc,
+    access: docAccess,
   });
 
   const authRoutes = createAuthRoutes({
@@ -160,55 +160,51 @@ export function createAppServer(options: AppServerOptions) {
     store,
     rateLimiter,
     getMembersDoc,
-    authenticateRequest,
+    authenticateRequest: docAccess.authenticateRequest,
     enqueueMembersOp,
     closeRevokedSockets: wsHub.closeRevokedSockets,
     recordActivity,
   });
 
   async function renderPage(req: Request, srv: { url: URL }, rootDoc: string): Promise<Response> {
-    const actor = await authenticateRequest(req);
-    if (rootToken && !actor) return renderNotePage(UNAUTHENTICATED_NOTE, 401);
-
+    const actor = await docAccess.authenticateRequest(req);
     const membersDoc = rootToken ? await getMembersDoc() : null;
-    if (rootToken && membersDoc && docPolicies) {
-      try {
-        authorizeRead(actor, membersDoc, rootDoc, docPolicies);
-      } catch (error) {
-        return renderNotePage(error instanceof Error ? error.message : "Access denied", 403);
-      }
+    const roles = await docAccess.resolveRoles(actor);
+
+    const canReadRoot = docAccess.canRead(actor, rootDoc, membersDoc, roles);
+    if (!canReadRoot) {
+      if (rootToken && !actor) return renderNotePage(UNAUTHENTICATED_NOTE, 401);
+      return renderNotePage(`Read access denied for "${rootDoc}"`, 403);
     }
 
-    const [shellRes, docs] = await Promise.all([
+    const [shellRes, allInfos] = await Promise.all([
       fetch(new URL("/_shell", srv.url)),
-      store.getAll(),
+      store.listInfo(),
     ]);
+
+    const readableInfos = allInfos.filter((info) =>
+      docAccess.canRead(actor, info.name, membersDoc, roles),
+    );
+    const docs: Record<string, unknown> = {};
+    await Promise.all(
+      readableInfos.map(async (info) => {
+        try {
+          docs[info.name] = await docAccess.readDocument(actor, info.name);
+        } catch {
+          // Skip documents that cannot be computed yet
+        }
+      }),
+    );
 
     if (rootDoc !== "workspace" && !(rootDoc in docs)) {
       return renderNotePage(`Page "${rootDoc}" not found.`, 404);
     }
 
-    if (rootToken && sealKey && actor && membersDoc) {
-      docs[MEMBERS_DOC] = projectMembersForActor(
-        membersDoc,
-        actor,
-        rootToken,
-        sealKey,
-        wsHub.collectPresence(),
-      );
-      if (docPolicies) {
-        for (const name of Object.keys(docs)) {
-          try {
-            authorizeRead(actor, membersDoc, name, docPolicies);
-          } catch {
-            delete docs[name];
-          }
-        }
-      }
-    } else {
-      delete docs[MEMBERS_DOC];
+    if ("workspace" in docs) {
+      docs.workspace = docAccess.filterWorkspaceDoc(docs.workspace, actor, membersDoc, roles);
     }
 
+    // Resolve parameterized view refs referenced by workspace/page docs
     for (const value of Object.values(docs)) {
       if (!isRecord(value)) continue;
       for (const field of Object.values(value)) {
@@ -218,11 +214,11 @@ export function createAppServer(options: AppServerOptions) {
           const target = item.ref.slice("doc://".length);
           if (target.includes("?") && !(target in docs)) {
             const base = parseDocTarget(target).name;
-            if (store.isParameterizedView(base)) {
+            if (store.isParameterizedView(base) && docAccess.canRead(actor, target, membersDoc, roles)) {
               try {
-                docs[target] = await store.get(target);
+                docs[target] = await docAccess.readDocument(actor, target);
               } catch {
-                // ignore invalid query ref
+                // Ignore invalid query ref
               }
             }
           } else {
@@ -277,7 +273,7 @@ export function createAppServer(options: AppServerOptions) {
       },
       "/mcp": {
         POST: async (req) => {
-          const actor = await authenticateRequest(req);
+          const actor = await docAccess.authenticateRequest(req);
           if (rootToken && !actor) {
             return Response.json(
               { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Authentication required" } },
@@ -298,48 +294,10 @@ export function createAppServer(options: AppServerOptions) {
           const response = await handleMcpMessage(payload, {
             store,
             schemas,
-            readDocument: async (doc) => {
-              const base = parseDocTarget(doc).name;
-              if (base === MEMBERS_DOC) {
-                if (!rootToken || !sealKey || !actor) return { authEnabled: false };
-                return projectMembersForActor(
-                  await getMembersDoc(),
-                  actor,
-                  rootToken,
-                  sealKey,
-                  wsHub.collectPresence(),
-                );
-              }
-              if (rootToken && docPolicies) {
-                authorizeRead(actor, await getMembersDoc(), base, docPolicies);
-              }
-              return store.get(doc);
-            },
-            createDocument: async (doc, data) => {
-              if (rootToken) {
-                authorizeWrite(actor, await getMembersDoc(), { kind: "doc-create", doc }, docPolicies);
-              } else if (doc === MEMBERS_DOC) {
-                throw new Error("Set ROOT_TOKEN to enable member management");
-              }
-              const created = await store.create(doc, data);
-              await recordActivity(actor, doc, `created ${doc}`);
-              return created;
-            },
-            patchDocument: async (doc, patch) => {
-              const membersDoc = rootToken ? await getMembersDoc() : null;
-              if (rootToken && membersDoc) {
-                authorizeWrite(actor, membersDoc, { kind: "doc-patch", doc, patch }, docPolicies);
-              } else if (doc === MEMBERS_DOC) {
-                throw new Error("Set ROOT_TOKEN to enable member management");
-              }
-              const schema = schemas?.[doc];
-              if (schema) {
-                validatePatchWithSchema(doc, schema, patch, rootToken ? actor : undefined, membersDoc);
-              }
-              const updated = await store.patch(doc, patch);
-              await recordActivity(actor, doc, `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`);
-              return updated;
-            },
+            listDocuments: () => docAccess.listReadableDocs(actor),
+            readDocument: (doc) => docAccess.readDocument(actor, doc),
+            createDocument: (doc, data) => docAccess.createDocument(actor, doc, data),
+            patchDocument: (doc, patch) => docAccess.patchDocument(actor, doc, patch),
           });
           return response === null ? new Response(null, { status: 202 }) : Response.json(response);
         },
@@ -350,11 +308,16 @@ export function createAppServer(options: AppServerOptions) {
         if (!isSameOrigin(req)) {
           return new Response("Cross-origin WebSocket blocked", { status: 403 });
         }
-        const actor = await authenticateRequest(req);
+        const actor = await docAccess.authenticateRequest(req);
         if (rootToken && !actor) return new Response("Authentication required", { status: 401 });
         if (
           srv.upgrade(req, {
-            data: { actor, subscribedMembers: false, queryViews: new Map() },
+            data: {
+              actor,
+              subscribedMembers: false,
+              sharedDocs: new Set(),
+              projectedDocs: new Map(),
+            },
           })
         ) {
           return undefined;

@@ -2,6 +2,8 @@ import { isJsonPatch, isRecord, type JsonPatchOperation } from "../json-patch.ts
 import { applyPatchToElement, type DomElementLike } from "./dom-patch.ts";
 
 export interface DocPatchEventDetail {
+  /** Optional target document override (lets read-only view components patch a backing doc). */
+  doc?: string;
   patch: JsonPatchOperation[];
 }
 
@@ -9,6 +11,11 @@ export interface DocPatchedEventDetail {
   doc: string;
   patch: JsonPatchOperation[];
   isSnapshot: boolean;
+}
+
+export interface DocRevokedEventDetail {
+  doc: string;
+  reason: string;
 }
 
 export interface AppToastDetail {
@@ -21,6 +28,7 @@ export interface AppToastDetail {
 export interface DomSyncOptions {
   onError?: (message: string, doc?: string) => void;
   onRevoked?: (reason: string) => void;
+  onDocRevoked?: (doc: string, reason: string) => void;
   headers?: Record<string, string>;
 }
 
@@ -46,7 +54,7 @@ export function createDomSyncClient(
 ): DomSyncClient {
   const opts: DomSyncOptions =
     typeof optionsOrOnError === "function" ? { onError: optionsOrOnError } : (optionsOrOnError ?? {});
-  const { onError, onRevoked, headers } = opts;
+  const { onError, onRevoked, onDocRevoked, headers } = opts;
 
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -119,7 +127,7 @@ export function createDomSyncClient(
       const custom = event as CustomEvent<DocPatchEventDetail>;
       if (!custom.detail?.patch) return;
       event.stopPropagation();
-      sendPatch(doc, custom.detail.patch);
+      sendPatch(custom.detail.doc ?? doc, custom.detail.patch);
     };
     patchListeners.set(element, onPatch);
     element.addEventListener("doc-patch", onPatch);
@@ -178,6 +186,19 @@ export function createDomSyncClient(
               detail: { doc: payload.doc, patch: payload.patch, isSnapshot },
             }));
           }
+        } else if (payload.type === "revoked-doc" && typeof payload.doc === "string" && typeof payload.reason === "string") {
+          const targets = elementsByDoc.get(payload.doc);
+          if (targets) {
+            for (const el of [...targets]) {
+              el.removeAttribute("data-rev");
+              el.dispatchEvent(new CustomEvent<DocRevokedEventDetail>("doc-revoked", {
+                bubbles: false,
+                detail: { doc: payload.doc, reason: payload.reason },
+              }));
+            }
+          }
+          onDocRevoked?.(payload.doc, payload.reason);
+          onError?.(payload.reason, payload.doc);
         } else if (payload.type === "revoked" && typeof payload.reason === "string") {
           close();
           onRevoked?.(payload.reason);
@@ -231,7 +252,9 @@ export function observeDomDocuments(
   root: ParentNode = document,
 ): { client: DomSyncClient; close: () => void } {
   const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${wsProtocol}//${location.host}/ws`;
+  const code = new URLSearchParams(location.search).get("code");
+  const wsQuery = code ? `?code=${encodeURIComponent(code)}` : "";
+  const url = `${wsProtocol}//${location.host}/ws${wsQuery}`;
   const tracked = new Set<Element>();
 
   const client = createDomSyncClient(url, {
@@ -296,6 +319,7 @@ declare global {
   interface HTMLElementEventMap {
     "doc-patch": CustomEvent<DocPatchEventDetail>;
     "doc-patched": CustomEvent<DocPatchedEventDetail>;
+    "doc-revoked": CustomEvent<DocRevokedEventDetail>;
   }
   interface DocumentEventMap {
     "app-toast": CustomEvent<AppToastDetail>;

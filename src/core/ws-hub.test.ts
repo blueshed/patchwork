@@ -5,6 +5,7 @@ import { join } from "node:path";
 import indexHtml from "../app/index.html";
 import { APP_SCHEMAS, APP_VIEWS } from "../app/views.ts";
 import { createDomSyncClient, type SyncTarget } from "./client/dom-sync.ts";
+import type { DocumentSchemas } from "./schema.ts";
 import { createAppServer } from "./server.ts";
 
 class FakeSyncElement extends EventTarget {
@@ -91,7 +92,6 @@ describe("WebSocket hub and dom-sync client", () => {
     const server = startTestServer();
     const wsUrl = server.url.toString().replace(/^http/, "ws") + "ws";
 
-    // First fetch SSR so rev=1 is established
     const ssrRes = await fetch(server.url);
     expect(ssrRes.status).toBe(200);
 
@@ -102,14 +102,12 @@ describe("WebSocket hub and dom-sync client", () => {
     await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
     ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as Record<string, unknown>);
 
-    // Subscribe with matching rev=1 — should NOT resend snapshot; ping/pong confirms silence
     ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 1 }));
     ws.send(JSON.stringify({ type: "ping" }));
     await Bun.sleep(50);
 
     expect(received).toEqual([{ type: "pong" }]);
 
-    // Subscribe with stale rev=0 — DOES send fresh snapshot
     ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 0 }));
     await Bun.sleep(50);
 
@@ -136,7 +134,6 @@ describe("WebSocket hub and dom-sync client", () => {
     expect(bobCard.getAttribute("greeting")).toBe("Hello");
     expect(bobSummary.getAttribute("toast-count")).toBe("0");
 
-    // Alice bumps toastCount; Bob's greeting AND derived summary update live
     alice.sendPatch("welcome", [{ op: "replace", path: "/toastCount", value: 1 }]);
     await Bun.sleep(80);
 
@@ -154,5 +151,213 @@ describe("WebSocket hub and dom-sync client", () => {
       },
     });
     expect(res.status).toBe(403);
+  });
+
+  test("Story: revokes active /ws subscriptions live on role removal, updates affordances live, and scopes capability links", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "patchwork-ws-live-"));
+    const rootToken = "cafe-root-secret";
+    writeFileSync(
+      join(dir, "workspace.json"),
+      JSON.stringify({
+        cards: [
+          { tag: "orders-board", ref: "doc://orders" },
+          { tag: "till-board", ref: "doc://till" },
+        ],
+      }),
+    );
+    writeFileSync(join(dir, "staff.json"), JSON.stringify({ jobs: {} }));
+    writeFileSync(
+      join(dir, "orders.json"),
+      JSON.stringify({
+        items: {
+          o1: { customer: "Ann", code: "ann-secret-code", status: "placed" },
+          o2: { customer: "Jo", code: "jo-secret-code", status: "placed" },
+        },
+      }),
+    );
+
+    const schemas: DocumentSchemas = {
+      staff: {
+        read: "all",
+        write: "bdfl",
+        collections: {
+          jobs: {
+            kind: "keyed",
+            fields: {
+              memberId: { type: "string", required: true },
+              roles: { type: "string", required: true },
+            },
+          },
+        },
+      },
+      orders: {
+        read: { any: [{ role: "till" }, { role: "kitchen" }, "holder"] },
+        collections: {
+          items: {
+            kind: "keyed",
+            capabilityField: "code",
+            add: { role: "till" },
+            readItem: { any: [{ role: "till" }, { role: "kitchen" }, "holder"] },
+            fields: {
+              customer: { type: "string", required: true },
+              code: { type: "string", required: true, fill: { kind: "secret" } },
+              status: {
+                type: "string",
+                required: true,
+                enum: ["placed", "being-made", "cancelled"],
+                fill: { kind: "initial", value: "placed" },
+                moves: [
+                  { from: "placed", to: "being-made", by: { role: "kitchen" } },
+                  { from: "placed", to: "cancelled", by: { any: [{ role: "till" }, "holder"] } },
+                ],
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const server = createAppServer({
+      html: indexHtml,
+      port: 0,
+      development: false,
+      dataDir: dir,
+      rootToken,
+      rolesSource: { doc: "staff", collection: "jobs", memberField: "memberId", rolesField: "roles" },
+      schemas,
+      views: [
+        {
+          name: "till",
+          deps: ["orders"],
+          read: { role: "till" },
+          compute: ({ orders }) => ({ count: Object.keys((orders as { items: Record<string, unknown> }).items).length }),
+        },
+        {
+          name: "order",
+          deps: ["orders"],
+          viewerScoped: true,
+          capability: true,
+          read: "holder",
+          compute: ({ orders }, _params, ctx) => {
+            const itemId = ctx?.actor?.capability?.itemId;
+            const item = itemId ? (orders as { items: Record<string, unknown> }).items[itemId] : null;
+            return { itemId: itemId ?? "", status: (item as { status?: string } | null)?.status ?? "" };
+          },
+        },
+      ],
+    });
+
+    cleanups.push(() => {
+      void server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const inviteRes = await fetch(new URL("/auth/action", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+      body: JSON.stringify({ kind: "invite", name: "Nora" }),
+    });
+    const invited = (await inviteRes.json()) as { id: string; link: string };
+    const noraToken = invited.link.replace("/auth/", "");
+
+    await fetch(new URL("/mcp", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "staff",
+            patch: [{ op: "add", path: "/jobs/nora", value: { memberId: invited.id, roles: "till, kitchen" } }],
+          },
+        },
+      }),
+    });
+
+    const wsUrl = server.url.toString().replace(/^http/, "ws") + "ws";
+    const noraMsgs: Array<Record<string, unknown>> = [];
+    const BunWs = WebSocket as unknown as new (u: string, o: { headers: Record<string, string> }) => WebSocket;
+    const noraWs = new BunWs(wsUrl, {
+      headers: { authorization: `Bearer ${noraToken}`, origin: server.url.origin },
+    });
+    cleanups.push(() => noraWs.close());
+
+    await new Promise<void>((resolve) => { noraWs.onopen = () => resolve(); });
+    noraWs.onmessage = (e) => noraMsgs.push(JSON.parse(String(e.data)) as Record<string, unknown>);
+
+    noraWs.send(JSON.stringify({ type: "subscribe", doc: "till" }));
+    noraWs.send(JSON.stringify({ type: "subscribe", doc: "orders" }));
+    await Bun.sleep(80);
+
+    const initialOrders = noraMsgs.find((m) => m.type === "patch" && m.doc === "orders") as {
+      patch: Array<{ value: { canAddItems: boolean; items: { o1: { allowedMoves: string } } } }>;
+    };
+    expect(initialOrders.patch[0]!.value.canAddItems).toBe(true);
+    expect(initialOrders.patch[0]!.value.items.o1.allowedMoves).toBe("being-made,cancelled");
+
+    // BDFL removes Nora's "till" role (leaving only "kitchen")
+    noraMsgs.length = 0;
+    await fetch(new URL("/mcp", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "staff",
+            patch: [{ op: "replace", path: "/jobs/nora/roles", value: "kitchen" }],
+          },
+        },
+      }),
+    });
+    await Bun.sleep(80);
+
+    expect(noraMsgs.some((m) => m.type === "revoked-doc" && m.doc === "till")).toBe(true);
+    const ordersUpdate = noraMsgs.find((m) => m.type === "patch" && m.doc === "orders") as {
+      patch: Array<{ op: string; path: string; value?: unknown }>;
+    };
+    expect(ordersUpdate).toBeDefined();
+    expect(ordersUpdate.patch).toContainEqual({ op: "replace", path: "/canAddItems", value: false });
+    expect(ordersUpdate.patch).toContainEqual({ op: "replace", path: "/items/o1/allowedMoves", value: "being-made" });
+
+    // Workspace SSR filters out unreadable "till" card for Nora now
+    const noraHome = await fetch(server.url, { headers: { authorization: `Bearer ${noraToken}` } });
+    const noraHtml = await noraHome.text();
+    expect(noraHtml).toContain('data-doc="orders"');
+    expect(noraHtml).not.toContain('data-doc="till"');
+
+    // Ann uses capability code ?code=ann-secret-code over SSR AND dom-sync backing-doc patch
+    const annPage = await fetch(new URL("/p/order?code=ann-secret-code", server.url));
+    expect(annPage.status).toBe(200);
+    const annHtml = await annPage.text();
+    expect(annHtml).toContain('item-id="o1"');
+    expect(annHtml).not.toContain("Jo");
+
+    const annViewEl = new FakeSyncElement("order-tracker");
+    const annClient = createDomSyncClient(`${wsUrl}?code=ann-secret-code`, {
+      headers: { origin: server.url.origin },
+    });
+    cleanups.push(() => annClient.close());
+    annClient.attach(annViewEl as unknown as SyncTarget, "order");
+    await Bun.sleep(80);
+    expect(annViewEl.getAttribute("status")).toBe("placed");
+
+    // Read-only view component patches backing "orders" doc via detail.doc
+    annViewEl.dispatchEvent(
+      new CustomEvent("doc-patch", {
+        detail: {
+          doc: "orders",
+          patch: [{ op: "replace", path: "/items/o1/status", value: "cancelled" }],
+        },
+      }),
+    );
+    await Bun.sleep(80);
+    expect(annViewEl.getAttribute("status")).toBe("cancelled");
   });
 });

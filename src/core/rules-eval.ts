@@ -1,0 +1,306 @@
+import { matchesAccessRule, type AccessContext } from "./access.ts";
+import { attachDocumentAffordances, matchesEditableWhen, moveMatchesFrom, schemaUsesAffordances } from "./affordances.ts";
+import type { Actor } from "./auth.ts";
+import { applyPatch, isRecord, parsePointer, type JsonPatchOperation } from "./json-patch.ts";
+import { applyItemFills, applyNumericEffects, computeNextSequence } from "./rules-effects.ts";
+import { validateDocumentWithSchema, validateFieldValue, validateItemObject } from "./schema.ts";
+import type { CollectionSchema, DocumentSchema, DocumentSchemas, FieldSchema, PatchOp } from "./schema-types.ts";
+
+export interface EvaluatePatchInput {
+  docName: string;
+  schema: DocumentSchema;
+  patch: JsonPatchOperation[];
+  docs: Record<string, unknown>;
+  /** Pass `undefined` in open mode (no auth) to skip access-rule checks. */
+  actor?: Actor | null;
+  roles?: ReadonlySet<string>;
+  schemas?: DocumentSchemas;
+}
+
+export interface EvaluatePatchResult {
+  updatedDocs: Record<string, unknown>;
+}
+
+function getExistingItems(col: CollectionSchema, colVal: unknown): Record<string, unknown>[] {
+  if (col.kind === "array" && Array.isArray(colVal)) return colVal.filter(isRecord);
+  if (col.kind === "keyed" && isRecord(colVal)) return Object.values(colVal).filter(isRecord);
+  return [];
+}
+
+function getItemByKey(col: CollectionSchema, colVal: unknown, itemKey: string): Record<string, unknown> | undefined {
+  if (col.kind === "array" && Array.isArray(colVal)) {
+    const idx = Number(itemKey);
+    const val = Number.isInteger(idx) ? colVal[idx] : undefined;
+    return isRecord(val) ? val : undefined;
+  }
+  if (col.kind === "keyed" && isRecord(colVal)) {
+    const val = colVal[itemKey];
+    return isRecord(val) ? val : undefined;
+  }
+  return undefined;
+}
+
+function colHasProtectedFields(col: CollectionSchema): boolean {
+  for (const field of Object.values(col.fields)) {
+    if (field.fill || field.immutable || field.moves?.length || field.editableWhen) return true;
+  }
+  return Object.values(col.nested ?? {}).some((n) => Boolean(n.immutable));
+}
+
+function assertWrite(
+  rule: Parameters<typeof matchesAccessRule>[0],
+  actor: Actor | null | undefined,
+  ctx: AccessContext,
+  pathLabel: string,
+): void {
+  if (actor !== undefined && !matchesAccessRule(rule, actor, ctx)) {
+    throw new Error(`Write access denied for path "${pathLabel}"`);
+  }
+}
+
+function allowedOpsFor(field: FieldSchema): PatchOp[] {
+  return field.ops ?? (field.required ? ["add", "replace", "test"] : ["add", "replace", "remove", "test"]);
+}
+
+function immutableMsg(imm: boolean | string, fallback: string): string {
+  return typeof imm === "string" ? imm : fallback;
+}
+
+/**
+ * Evaluates a JSON Patch against cloned document snapshots BEFORE writing anything.
+ * Enforces access rules, server fills, state moves + stamps, immutability, editableWhen,
+ * nested immutability, and atomic cross-document numeric effects.
+ */
+export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchResult {
+  const { docName, schema, patch, actor, roles, schemas } = input;
+  const workDocs: Record<string, unknown> = structuredClone(input.docs);
+  const mutatedDocs = new Set<string>([docName]);
+  const fields = schema.fields ?? {};
+  const collections = schema.collections ?? {};
+
+  for (const op of patch) {
+    const rootDoc = workDocs[docName];
+    if (!isRecord(rootDoc)) throw new Error(`Document "${docName}" must be an object`);
+    const tokens = parsePointer(op.path);
+    if (tokens.length === 0) {
+      throw new Error(`Root "${op.op}" at "" is not allowed on schema-declared document "${docName}"`);
+    }
+    const top = tokens[0]!;
+
+    // 1. Top-level scalar field: /<field>
+    if (top in fields) {
+      if (tokens.length !== 1) throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
+      const field = fields[top]!;
+      if (!allowedOpsFor(field).includes(op.op)) {
+        throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+      }
+      if (op.op !== "test") {
+        if (field.immutable && rootDoc[top] !== undefined) {
+          throw new Error(immutableMsg(field.immutable, `Field "${op.path}" cannot be changed`));
+        }
+        if (field.editableWhen && !matchesEditableWhen(field.editableWhen, rootDoc)) {
+          throw new Error(field.editableWhen.message ?? `Field "${top}" cannot be edited in the current state`);
+        }
+        assertWrite(field.write ?? schema.write, actor, { doc: docName, roles, item: rootDoc }, op.path);
+      }
+      if (op.op === "add" || op.op === "replace" || op.op === "test") validateFieldValue(op.path, field, op.value);
+      workDocs[docName] = applyPatch(rootDoc, [op]);
+      continue;
+    }
+
+    // 2. Collection: /<collection>/...
+    if (top in collections) {
+      const col = collections[top]!;
+      if (tokens.length === 1) throw new Error(`Replacing whole collection "${op.path}" is not allowed in "${docName}"`);
+      const itemKey = tokens[1]!;
+      if (col.kind === "array" && itemKey !== "-" && !/^(?:0|[1-9][0-9]*)$/.test(itemKey)) {
+        throw new Error(`Invalid array index "${itemKey}" in path "${op.path}"`);
+      }
+
+      const colVal = rootDoc[top];
+      const existingItems = getExistingItems(col, colVal);
+      const existingItem = getItemByKey(col, colVal, itemKey);
+      const itemCtx: AccessContext = { doc: docName, collection: top, itemId: itemKey, item: existingItem, roles };
+
+      // 2a. Whole item: /<collection>/<key>
+      if (tokens.length === 2) {
+        if (op.op === "add") {
+          if (col.allowAdd === false) throw new Error(`Adding items at "${op.path}" is not allowed in "${docName}"`);
+          if (col.kind === "keyed" && existingItem !== undefined && colHasProtectedFields(col)) {
+            throw new Error(`Item "${itemKey}" already exists in "${docName}/${top}"`);
+          }
+          assertWrite(col.add ?? col.write ?? schema.write, actor, itemCtx, op.path);
+          validateItemObject(op.path, col.fields, op.value, col.nested, true);
+          const filledItem = applyItemFills(col, existingItems, op.value as Record<string, unknown>, workDocs, actor ?? null);
+          validateItemObject(op.path, col.fields, filledItem, col.nested, false);
+          workDocs[docName] = applyPatch(rootDoc, [{ op: "add", path: op.path, value: filledItem }]);
+          applyNumericEffects(col, { kind: "add" }, filledItem, workDocs, mutatedDocs);
+        } else if (op.op === "replace") {
+          if (colHasProtectedFields(col)) {
+            throw new Error(`Whole-item replace is not allowed on "${op.path}"; patch individual fields instead`);
+          }
+          assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          validateItemObject(op.path, col.fields, op.value, col.nested, false);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+        } else if (op.op === "remove") {
+          if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
+          assertWrite(col.remove ?? col.write ?? schema.write, actor, itemCtx, op.path);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+        } else if (op.op === "move") {
+          if (col.kind !== "array" || col.allowMove === false) {
+            throw new Error(`Operation "move" is not allowed on "${op.path}" in "${docName}"`);
+          }
+          const fromTokens = parsePointer(op.from);
+          if (fromTokens.length !== 2 || fromTokens[0] !== top) {
+            throw new Error(`Cannot move from "${op.from}" into "${op.path}" in "${docName}"`);
+          }
+          assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+        } else if (op.op === "test") {
+          validateItemObject(op.path, col.fields, op.value, col.nested, false);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+        } else {
+          throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+        }
+        continue;
+      }
+
+      // 2b. Item field: /<collection>/<key>/<field>
+      if (tokens.length === 3) {
+        if (!existingItem) throw new Error(`Item "${itemKey}" not found in "${docName}/${top}"`);
+        const fieldName = tokens[2]!;
+
+        if (col.nested && fieldName in col.nested) {
+          const nestedSchema = col.nested[fieldName]!;
+          if (op.op !== "test" && nestedSchema.immutable) {
+            throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${fieldName}" cannot be changed`));
+          }
+          if (op.op !== "test") assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+          continue;
+        }
+
+        if (!(fieldName in col.fields)) {
+          throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
+        }
+        const field = col.fields[fieldName]!;
+        if (!allowedOpsFor(field).includes(op.op)) {
+          throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+        }
+        if (op.op === "test") {
+          validateFieldValue(op.path, field, op.value);
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+          continue;
+        }
+
+        // State-machine move field
+        if (field.moves?.length) {
+          if (op.op !== "replace" && op.op !== "add") {
+            throw new Error(`Operation "${op.op}" is not allowed on state field "${op.path}"`);
+          }
+          validateFieldValue(op.path, field, op.value);
+          const currentVal = existingItem[fieldName];
+          const nextVal = String(op.value);
+          const candidates = field.moves.filter((m) => moveMatchesFrom(m.from, currentVal) && m.to === nextVal);
+          if (candidates.length === 0) {
+            throw new Error(field.invalidMoveMessage ?? "that isn't a move you can make");
+          }
+          const matched = candidates.find((m) => actor === undefined || matchesAccessRule(m.by, actor, itemCtx));
+          if (!matched) {
+            throw new Error(`Write access denied for move "${String(currentVal)}" -> "${nextVal}" on "${op.path}"`);
+          }
+          workDocs[docName] = applyPatch(rootDoc, [op]);
+          const updatedItem = getItemByKey(col, (workDocs[docName] as Record<string, unknown>)[top], itemKey)!;
+          if (matched.stampField) {
+            updatedItem[matched.stampField] = computeNextSequence(existingItems, matched.stampField, 1);
+          }
+          applyNumericEffects(
+            col,
+            { kind: "move", statusField: fieldName, from: String(currentVal), to: nextVal },
+            updatedItem,
+            workDocs,
+            mutatedDocs,
+          );
+          continue;
+        }
+
+        // Regular item field
+        if (field.fill) throw new Error(field.fillMessage ?? `${fieldName} is the server's to fill`);
+        if (field.immutable) throw new Error(immutableMsg(field.immutable, `Field "${op.path}" cannot be changed`));
+        if (field.editableWhen && !matchesEditableWhen(field.editableWhen, existingItem)) {
+          throw new Error(field.editableWhen.message ?? `Field "${fieldName}" cannot be edited in the current state`);
+        }
+        assertWrite(field.write ?? col.write ?? schema.write, actor, itemCtx, op.path);
+        if (op.op === "add" || op.op === "replace") validateFieldValue(op.path, field, op.value);
+        workDocs[docName] = applyPatch(rootDoc, [op]);
+        continue;
+      }
+
+      // 2c. Deeper nested path (e.g. /orders/o1/lines/0/qty)
+      const nestedName = tokens[2]!;
+      if (col.nested && nestedName in col.nested && col.nested[nestedName]!.immutable) {
+        throw new Error(immutableMsg(col.nested[nestedName]!.immutable, `Nested collection "${nestedName}" cannot be changed`));
+      }
+      throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
+    }
+
+    throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
+  }
+
+  validateDocumentWithSchema(docName, schema, workDocs[docName]);
+  const updatedDocs: Record<string, unknown> = { [docName]: workDocs[docName] };
+  for (const name of mutatedDocs) {
+    if (name === docName) continue;
+    const otherSchema = schemas?.[name];
+    if (otherSchema) validateDocumentWithSchema(name, otherSchema, workDocs[name]);
+    updatedDocs[name] = workDocs[name];
+  }
+  return { updatedDocs };
+}
+
+export function schemaNeedsPerSocketProjection(schema: DocumentSchema | undefined): boolean {
+  if (!schema) return false;
+  if (schemaUsesAffordances(schema)) return true;
+  return Object.values(schema.collections ?? {}).some((col) => Boolean(col.readItem || col.capabilityField));
+}
+
+/**
+ * Projects a document for a specific viewer: strips rows hidden by `readItem` or
+ * capability scope, then attaches viewer-specific UI affordances when enabled.
+ */
+export function projectDocumentForActor(
+  docName: string,
+  schema: DocumentSchema | undefined,
+  doc: unknown,
+  actor: Actor | null,
+  roles?: ReadonlySet<string>,
+): unknown {
+  if (!schema || !isRecord(doc)) return doc;
+  const filtered: Record<string, unknown> = { ...doc };
+
+  for (const [colName, col] of Object.entries(schema.collections ?? {})) {
+    const rawCol = filtered[colName];
+    const capMatchesCol = actor?.capability?.doc === docName && actor.capability.collection === colName;
+    if (!col.readItem && !capMatchesCol) continue;
+
+    const allowRow = (itemId: string, item: unknown): boolean => {
+      if (!isRecord(item)) return false;
+      if (col.readItem) {
+        return matchesAccessRule(col.readItem, actor, { doc: docName, collection: colName, itemId, item, roles });
+      }
+      return actor?.capability?.itemId === itemId;
+    };
+
+    if (col.kind === "keyed" && isRecord(rawCol)) {
+      const nextCol: Record<string, unknown> = {};
+      for (const [itemId, item] of Object.entries(rawCol)) {
+        if (allowRow(itemId, item)) nextCol[itemId] = item;
+      }
+      filtered[colName] = nextCol;
+    } else if (col.kind === "array" && Array.isArray(rawCol)) {
+      filtered[colName] = rawCol.filter((item, idx) => allowRow(String(idx), item));
+    }
+  }
+
+  return attachDocumentAffordances(docName, schema, filtered, actor, roles);
+}

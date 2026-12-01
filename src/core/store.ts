@@ -1,5 +1,7 @@
 import { readdir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import type { AccessRule } from "./access.ts";
+import type { Actor } from "./auth.ts";
 import { applyPatch, diffJson, VALID_DOC_NAME, type JsonPatchOperation } from "./json-patch.ts";
 
 export interface DocumentInfo {
@@ -7,31 +9,37 @@ export interface DocumentInfo {
   kind: "document" | "view";
   readOnly: boolean;
   parameterized?: boolean;
+  viewerScoped?: boolean;
   deps?: string[];
+}
+
+export interface ViewContext {
+  actor?: Actor | null;
+  roles?: ReadonlySet<string>;
 }
 
 export interface ViewDefinition {
   name: string;
   deps: string[];
   parameterized?: boolean;
-  compute: (docs: Record<string, unknown>, params: URLSearchParams) => unknown;
+  viewerScoped?: boolean;
+  read?: AccessRule;
+  capability?: boolean;
+  compute: (docs: Record<string, unknown>, params: URLSearchParams, ctx?: ViewContext) => unknown;
+}
+
+export interface TransactionContext {
+  get<T = unknown>(name: string): Promise<T>;
+  set(name: string, value: unknown): void;
 }
 
 export type DocumentValidator = (data: unknown) => void;
 export type ChangeListener = (doc: string, patch: JsonPatchOperation[], value: unknown, rev: number) => void;
-
-export interface ParsedDocTarget {
-  name: string;
-  params: URLSearchParams;
-  canonical: string;
-  hasQuery: boolean;
-}
+export interface ParsedDocTarget { name: string; params: URLSearchParams; canonical: string; hasQuery: boolean; }
 
 export function parseDocTarget(target: string): ParsedDocTarget {
   const qIdx = target.indexOf("?");
-  if (qIdx === -1) {
-    return { name: target, params: new URLSearchParams(), canonical: target, hasQuery: false };
-  }
+  if (qIdx === -1) return { name: target, params: new URLSearchParams(), canonical: target, hasQuery: false };
   const name = target.slice(0, qIdx);
   const rawParams = new URLSearchParams(target.slice(qIdx + 1));
   const sorted = new URLSearchParams([...rawParams.entries()].sort(([a], [b]) => a.localeCompare(b)));
@@ -60,11 +68,7 @@ export class JsonDocumentStore {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly listeners = new Set<ChangeListener>();
 
-  constructor(
-    dataDir: string,
-    views: ViewDefinition[] = [],
-    validators: Record<string, DocumentValidator> = {},
-  ) {
+  constructor(dataDir: string, views: ViewDefinition[] = [], validators: Record<string, DocumentValidator> = {}) {
     this.dataDir = dataDir;
     for (const view of views) this.defineView(view);
     for (const [name, validator] of Object.entries(validators)) this.defineValidator(name, validator);
@@ -92,9 +96,11 @@ export class JsonDocumentStore {
     return next;
   }
 
-  getRevision(target: string): number {
-    return this.revisions.get(parseDocTarget(target).name) ?? 0;
-  }
+  getRevision(target: string): number { return this.revisions.get(parseDocTarget(target).name) ?? 0; }
+  getViewDefinition(target: string): ViewDefinition | undefined { return this.views.get(parseDocTarget(target).name); }
+  isView(target: string): boolean { return this.views.has(parseDocTarget(target).name); }
+  isParameterizedView(target: string): boolean { return Boolean(this.getViewDefinition(target)?.parameterized); }
+  isViewerScopedView(target: string): boolean { return Boolean(this.getViewDefinition(target)?.viewerScoped); }
 
   subscribe(listener: ChangeListener): () => void {
     this.listeners.add(listener);
@@ -127,46 +133,32 @@ export class JsonDocumentStore {
     };
 
     for (const dep of view.deps) {
-      if (visitsTarget(dep, new Set())) {
-        throw new Error(`Circular view dependency involving "${view.name}"`);
-      }
+      if (visitsTarget(dep, new Set())) throw new Error(`Circular view dependency involving "${view.name}"`);
     }
-
-    this.views.set(view.name, {
-      name: view.name,
-      deps: [...view.deps],
-      parameterized: view.parameterized,
-      compute: view.compute,
-    });
+    this.views.set(view.name, { ...view, deps: [...view.deps] });
   }
 
-  isView(target: string): boolean {
-    return this.views.has(parseDocTarget(target).name);
-  }
-
-  isParameterizedView(target: string): boolean {
-    return Boolean(this.views.get(parseDocTarget(target).name)?.parameterized);
-  }
-
-  /** Recomputes an external/push view (e.g. activity log) and emits minimal diffs. */
   async refreshView(name: string): Promise<void> {
-    if (!this.views.has(name)) return;
+    const def = this.views.get(name);
+    if (!def) return;
+    if (def.parameterized || def.viewerScoped) {
+      this.emit(name, [], null, this.bumpRevision(name));
+      return;
+    }
     const hadPrev = this.viewCache.has(name);
     const prev = this.viewCache.get(name);
     const next = await this.computeView(name, new URLSearchParams(), true);
     const patch: JsonPatchOperation[] = hadPrev
       ? diffJson(prev, next)
       : [{ op: "replace", path: "", value: structuredClone(next) }];
-    if (patch.length > 0) {
-      this.emit(name, patch, next, this.bumpRevision(name));
-    }
+    if (patch.length > 0) this.emit(name, patch, next, this.bumpRevision(name));
   }
 
   private async listFiles(): Promise<string[]> {
     const entries = await readdir(this.dataDir, { withFileTypes: true });
     return entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-      .map((entry) => entry.name.slice(0, -5))
+      .filter((e) => e.isFile() && e.name.endsWith(".json"))
+      .map((e) => e.name.slice(0, -5))
       .filter((name) => VALID_DOC_NAME.test(name))
       .sort();
   }
@@ -178,51 +170,50 @@ export class JsonDocumentStore {
   async listInfo(): Promise<DocumentInfo[]> {
     return (await this.list()).map((name) => {
       const view = this.views.get(name);
-      if (view) {
-        return {
-          name,
-          kind: "view",
-          readOnly: true,
-          ...(view.parameterized ? { parameterized: true } : {}),
-          deps: [...view.deps],
-        };
-      }
-      return { name, kind: "document", readOnly: false };
+      return view
+        ? {
+            name, kind: "view", readOnly: true,
+            ...(view.parameterized ? { parameterized: true } : {}),
+            ...(view.viewerScoped ? { viewerScoped: true } : {}),
+            deps: [...view.deps],
+          }
+        : { name, kind: "document", readOnly: false };
     });
   }
 
-  async getAll(): Promise<Record<string, unknown>> {
+  async getAll(ctx?: ViewContext): Promise<Record<string, unknown>> {
     const entries = await Promise.all(
       (await this.list()).map(async (name) => {
-        try {
-          return [name, await this.get(name)] as const;
-        } catch {
-          return null;
-        }
+        try { return [name, await this.get(name, ctx)] as const; } catch { return null; }
       }),
     );
     return Object.fromEntries(entries.filter((e): e is readonly [string, unknown] => e !== null));
   }
 
-  private async computeView(name: string, params: URLSearchParams, cacheResult: boolean): Promise<unknown> {
+  private async computeView(
+    name: string,
+    params: URLSearchParams,
+    cacheResult: boolean,
+    ctx?: ViewContext,
+  ): Promise<unknown> {
     const view = this.views.get(name)!;
-    const depEntries = await Promise.all(view.deps.map(async (dep) => [dep, await this.get(dep)] as const));
-    const computed = structuredClone(view.compute(Object.fromEntries(depEntries), params));
+    const depEntries = await Promise.all(view.deps.map(async (dep) => [dep, await this.get(dep, ctx)] as const));
+    const computed = structuredClone(view.compute(Object.fromEntries(depEntries), params, ctx));
     if (cacheResult) this.viewCache.set(name, structuredClone(computed));
     this.ensureRevision(name);
     return computed;
   }
 
-  async get<T = unknown>(target: string): Promise<T> {
+  async get<T = unknown>(target: string, ctx?: ViewContext): Promise<T> {
     const { name, params, hasQuery } = parseDocTarget(target);
     this.assertValidName(name);
 
     const view = this.views.get(name);
     if (view) {
       if (hasQuery && !view.parameterized) throw new Error(`View "${name}" does not accept query parameters`);
-      if (view.parameterized) return (await this.computeView(name, params, false)) as T;
+      if (view.parameterized || view.viewerScoped) return (await this.computeView(name, params, false, ctx)) as T;
       if (this.viewCache.has(name)) return structuredClone(this.viewCache.get(name)) as T;
-      return (await this.computeView(name, params, true)) as T;
+      return (await this.computeView(name, params, true, ctx)) as T;
     }
 
     if (hasQuery) throw new Error(`Document "${name}" does not accept query parameters`);
@@ -237,7 +228,8 @@ export class JsonDocumentStore {
     return data;
   }
 
-  dependentViewsInOrder(changedDoc: string): string[] {
+  dependentViewsInOrder(changedDocs: string | string[]): string[] {
+    const sources = Array.isArray(changedDocs) ? changedDocs : [changedDocs];
     const affected = new Set<string>();
     const collect = (source: string) => {
       for (const view of this.views.values()) {
@@ -247,7 +239,7 @@ export class JsonDocumentStore {
         }
       }
     };
-    collect(changedDoc);
+    for (const src of sources) collect(src);
 
     const ordered: string[] = [];
     const visited = new Set<string>();
@@ -262,22 +254,27 @@ export class JsonDocumentStore {
     return ordered;
   }
 
-  private async recomputeDependents(changedDoc: string): Promise<void> {
-    for (const viewName of this.dependentViewsInOrder(changedDoc)) {
+  private async warmDependentViews(changedDocs: string | string[]): Promise<void> {
+    for (const viewName of this.dependentViewsInOrder(changedDocs)) {
+      const def = this.views.get(viewName);
+      if (def && !def.parameterized && !def.viewerScoped && !this.viewCache.has(viewName)) {
+        try { await this.computeView(viewName, new URLSearchParams(), true); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private async recomputeDependents(changedDocs: string | string[]): Promise<void> {
+    for (const viewName of this.dependentViewsInOrder(changedDocs)) {
       const def = this.views.get(viewName);
       if (!def) continue;
-      if (def.parameterized) {
+      if (def.parameterized || def.viewerScoped) {
         this.emit(viewName, [], null, this.bumpRevision(viewName));
         continue;
       }
       const hadPrev = this.viewCache.has(viewName);
       const prev = this.viewCache.get(viewName);
       let next: unknown;
-      try {
-        next = await this.computeView(viewName, new URLSearchParams(), true);
-      } catch {
-        continue;
-      }
+      try { next = await this.computeView(viewName, new URLSearchParams(), true); } catch { continue; }
       const patch: JsonPatchOperation[] = hadPrev
         ? diffJson(prev, next)
         : [{ op: "replace", path: "", value: structuredClone(next) }];
@@ -299,23 +296,76 @@ export class JsonDocumentStore {
     return copy;
   }
 
+  /**
+   * Deadlock-free atomic multi-document update. Acquires per-document locks in sorted
+   * order, validates all staged docs before writing any file, then persists and broadcasts.
+   */
+  async transaction<T>(docNames: string[], fn: (tx: TransactionContext) => Promise<T> | T): Promise<T> {
+    const sorted = [...new Set(docNames)].sort();
+    for (const name of sorted) {
+      this.assertValidName(name);
+      if (this.views.has(name)) throw new Error(`Document "${name}" is a read-only derived view`);
+    }
+
+    const prevQueues = sorted.map((name) => this.queues.get(name) ?? Promise.resolve());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    for (const name of sorted) this.queues.set(name, gate);
+
+    try {
+      await Promise.all(prevQueues.map((p) => p.catch(() => undefined)));
+      const lockedSet = new Set(sorted);
+      const originals = new Map<string, unknown>();
+      const staged = new Map<string, unknown>();
+
+      const tx: TransactionContext = {
+        get: async <U = unknown>(name: string): Promise<U> => {
+          if (!lockedSet.has(name)) throw new Error(`Document "${name}" is not part of this transaction`);
+          if (staged.has(name)) return structuredClone(staged.get(name)) as U;
+          const data = await this.get<U>(name);
+          if (!originals.has(name)) originals.set(name, structuredClone(data));
+          return data;
+        },
+        set: (name: string, value: unknown): void => {
+          if (!lockedSet.has(name)) throw new Error(`Document "${name}" is not part of this transaction`);
+          staged.set(name, structuredClone(value));
+        },
+      };
+
+      const result = await fn(tx);
+      if (staged.size === 0) return result;
+
+      const changedNames = [...staged.keys()];
+      for (const name of changedNames) {
+        if (!originals.has(name)) originals.set(name, await this.get(name));
+        this.validators.get(name)?.(staged.get(name));
+      }
+      await this.warmDependentViews(changedNames);
+
+      const emitted: Array<{ name: string; patch: JsonPatchOperation[]; next: unknown; rev: number }> = [];
+      for (const name of changedNames) {
+        const nextVal = staged.get(name);
+        const patch = diffJson(originals.get(name), nextVal);
+        if (patch.length === 0) continue;
+        await writeFileAtomic(this.getFilePath(name), `${JSON.stringify(nextVal, null, 2)}\n`);
+        this.cache.set(name, structuredClone(nextVal));
+        emitted.push({ name, patch, next: nextVal, rev: this.bumpRevision(name) });
+      }
+      for (const e of emitted) this.emit(e.name, e.patch, e.next, e.rev);
+      if (emitted.length > 0) await this.recomputeDependents(emitted.map((e) => e.name));
+      return result;
+    } finally {
+      release();
+    }
+  }
+
   async patch<T = unknown>(name: string, operations: JsonPatchOperation[]): Promise<T> {
     this.assertValidName(name);
     if (this.views.has(name)) throw new Error(`Document "${name}" is a read-only derived view`);
 
     const previous = this.queues.get(name) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
-      for (const viewName of this.dependentViewsInOrder(name)) {
-        const def = this.views.get(viewName);
-        if (def && !def.parameterized && !this.viewCache.has(viewName)) {
-          try {
-            await this.computeView(viewName, new URLSearchParams(), true);
-          } catch {
-            // Ignore if another dependency does not exist yet
-          }
-        }
-      }
-
+      await this.warmDependentViews(name);
       const current = await this.get<T>(name);
       const updated = applyPatch(current, operations);
       this.validators.get(name)?.(updated);
