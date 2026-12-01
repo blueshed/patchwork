@@ -56,6 +56,51 @@ export type WriteIntent =
   | { kind: "create-agent"; label: string }
   | { kind: "revoke-agent"; agentId: string };
 
+export type AccessRule = "all" | "bdfl" | string[];
+
+export interface DocPolicy {
+  read?: AccessRule;
+  write?: AccessRule;
+}
+
+export type DocPolicies = Record<string, DocPolicy>;
+
+function matchesAccessRule(
+  rule: AccessRule | undefined,
+  memberId: string,
+  isBdfl: boolean,
+): boolean {
+  if (!rule || rule === "all") return true;
+  if (rule === "bdfl") return isBdfl;
+  return isBdfl || rule.includes(memberId);
+}
+
+export function authorizeRead(
+  actor: Actor | null,
+  doc: MembersDocument,
+  targetDoc: string,
+  policies?: DocPolicies,
+): void {
+  if (!actor) {
+    throw new Error("Authentication required");
+  }
+  const actingMember = doc.members.find((m) => m.id === actor.memberId);
+  if (!actingMember) {
+    throw new Error("Member not found");
+  }
+  const bdfl = findBdfl(doc);
+  const actorIsBdfl = bdfl !== undefined && actingMember.id === bdfl.id;
+  if (
+    !matchesAccessRule(
+      policies?.[targetDoc]?.read,
+      actingMember.id,
+      actorIsBdfl,
+    )
+  ) {
+    throw new Error(`Read access denied for "${targetDoc}"`);
+  }
+}
+
 export type GroupAction = Exclude<
   WriteIntent,
   { kind: "doc-create" } | { kind: "doc-patch" }
@@ -230,6 +275,7 @@ export function authorizeWrite(
   actor: Actor | null,
   doc: MembersDocument,
   intent: WriteIntent,
+  policies?: DocPolicies,
 ): void {
   if (!actor) {
     throw new Error("Authentication required");
@@ -257,6 +303,15 @@ export function authorizeWrite(
         throw new Error("Agent links cannot change the group");
       }
       throw new Error("Group membership must be updated through member actions");
+    }
+    if (
+      !matchesAccessRule(
+        policies?.[intent.doc]?.write,
+        actingMember.id,
+        actorIsBdfl,
+      )
+    ) {
+      throw new Error(`Write access denied for "${intent.doc}"`);
     }
     return;
   }

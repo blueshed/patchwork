@@ -1,6 +1,8 @@
-import { resolve } from "node:path";
+import { appendFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   applyGroupAction,
+  authorizeRead,
   authorizeWrite,
   buildAuthCookie,
   buildClearAuthCookie,
@@ -14,34 +16,61 @@ import {
   projectMembersForActor,
   resolveActor,
   type Actor,
+  type DocPolicies,
+  type GroupAction,
   type MembersDocument,
 } from "./auth.ts";
 import {
   applyPatchToElement,
+  parseDocRef,
   type DomElementLike,
 } from "./client/dom-patch.ts";
 import index from "./client/index.html";
-import { diffJson, isJsonPatch, isRecord } from "./json-patch.ts";
+import {
+  diffJson,
+  isJsonPatch,
+  isRecord,
+  VALID_DOC_NAME,
+} from "./json-patch.ts";
 import { handleMcpMessage } from "./mcp.ts";
-import { JsonDocumentStore, type ViewDefinition } from "./store.ts";
-import { APP_VIEWS } from "./views.ts";
+import {
+  JsonDocumentStore,
+  parseDocTarget,
+  type DocumentValidator,
+  type ViewDefinition,
+} from "./store.ts";
+import { APP_VALIDATORS, APP_VIEWS } from "./views.ts";
 
 export interface ServerOptions {
   port?: number;
   development?: boolean;
   dataDir?: string;
   views?: ViewDefinition[];
+  validators?: Record<string, DocumentValidator>;
+  docPolicies?: DocPolicies;
   /** Non-empty string enables link auth; null/empty/unset runs open. */
   rootToken?: string | null;
+  maxAuthFailuresPerMinute?: number;
+}
+
+export interface ActivityEntry {
+  at: string;
+  actor: string;
+  actorKind: "member" | "agent" | "open";
+  doc: string;
+  summary: string;
 }
 
 interface WsData {
   actor: Actor | null;
   subscribedMembers: boolean;
   lastMembersView?: Record<string, unknown>;
+  queryViews: Map<string, { baseName: string; lastValue?: unknown }>;
 }
 
 const DEFAULT_DATA_DIR = resolve(import.meta.dir, "../data");
+const ACTIVITY_DOC = "activity";
+const MAX_ACTIVITY_ENTRIES = 50;
 const UNAUTHENTICATED_NOTE =
   "This space is private. Open your personal sign-in link to enter.";
 
@@ -70,6 +99,35 @@ function isSecureRequest(req: Request): boolean {
     new URL(req.url).protocol === "https:" ||
     req.headers.get("x-forwarded-proto") === "https"
   );
+}
+
+function isSameOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
+}
+
+function summarizeGroupAction(action: GroupAction): string {
+  switch (action.kind) {
+    case "invite":
+      return `invite ${action.name.trim()}`;
+    case "set-readonly":
+      return `set-readonly ${action.targetId}`;
+    case "clear-readonly":
+      return `clear-readonly ${action.targetId}`;
+    case "remove-member":
+      return `remove-member ${action.targetId}`;
+    case "replace-link":
+      return `replace-link ${action.targetId}`;
+    case "create-agent":
+      return `create-agent ${action.label.trim()}`;
+    case "revoke-agent":
+      return `revoke-agent ${action.agentId}`;
+  }
 }
 
 function renderNotePage(
@@ -219,12 +277,17 @@ function renderDocumentsHtml(
   res: Response,
   docs: Record<string, unknown>,
   getRev: (docName: string) => number,
+  rootDoc = "workspace",
 ): Response {
   const rewritten = new HTMLRewriter()
     .on("[data-doc]", {
       element(el) {
-        const docName = el.getAttribute("data-doc");
+        let docName = el.getAttribute("data-doc");
         if (!docName) return;
+        if (el.tagName === "main" && docName === "workspace" && rootDoc !== "workspace") {
+          docName = rootDoc;
+          el.setAttribute("data-doc", rootDoc);
+        }
 
         const originalAttrs = [...el.attributes];
         const node = new HtmlNode(el.tagName, originalAttrs);
@@ -276,20 +339,67 @@ function sendError(
 export function createServer(options: ServerOptions = {}) {
   const development =
     options.development ?? process.env.NODE_ENV !== "production";
+  const dataDir = options.dataDir ?? DEFAULT_DATA_DIR;
   const rootToken = resolveRootToken(options);
   const sealKey = rootToken ? deriveSealKey(rootToken) : null;
+  const docPolicies = options.docPolicies;
+  const maxAuthFailures = options.maxAuthFailuresPerMinute ?? 20;
+
+  const activityEntries: ActivityEntry[] = [];
+  const activityLogPath = join(dataDir, "activity.jsonl");
+
+  const views = [...(options.views ?? APP_VIEWS)];
+  if (!views.some((v) => v.name === ACTIVITY_DOC)) {
+    views.push({
+      name: ACTIVITY_DOC,
+      deps: [],
+      compute: () => ({
+        count: activityEntries.length,
+        entries: [...activityEntries],
+      }),
+    });
+  }
+
   const store = new JsonDocumentStore(
-    options.dataDir ?? DEFAULT_DATA_DIR,
-    options.views ?? APP_VIEWS,
+    dataDir,
+    views,
+    options.validators ?? APP_VALIDATORS,
   );
 
   const activeSockets = new Set<Bun.ServerWebSocket<WsData>>();
+  const failedAuthByIp = new Map<string, { count: number; resetAt: number }>();
   let membersQueue: Promise<unknown> = Promise.resolve();
 
   function enqueueMembersOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = membersQueue.catch(() => undefined).then(fn);
     membersQueue = next;
     return next;
+  }
+
+  async function recordActivity(
+    actor: Actor | null,
+    doc: string,
+    summary: string,
+  ): Promise<void> {
+    const entry: ActivityEntry = {
+      at: new Date().toISOString(),
+      actor: actor
+        ? actor.isAgent && actor.agentLabel
+          ? `${actor.memberId} (${actor.agentLabel})`
+          : actor.memberId
+        : "open",
+      actorKind: actor ? (actor.isAgent ? "agent" : "member") : "open",
+      doc,
+      summary,
+    };
+    activityEntries.push(entry);
+    if (activityEntries.length > MAX_ACTIVITY_ENTRIES) {
+      activityEntries.splice(0, activityEntries.length - MAX_ACTIVITY_ENTRIES);
+    }
+    await appendFile(activityLogPath, `${JSON.stringify(entry)}\n`).catch(
+      () => undefined,
+    );
+    await store.refreshView(ACTIVITY_DOC);
   }
 
   async function getMembersDoc(): Promise<MembersDocument> {
@@ -315,6 +425,23 @@ export function createServer(options: ServerOptions = {}) {
     return resolveActor(token, membersDoc, rootToken);
   }
 
+  function isRateLimited(ip: string): boolean {
+    const now = Date.now();
+    const entry = failedAuthByIp.get(ip);
+    if (!entry || now >= entry.resetAt) return false;
+    return entry.count >= maxAuthFailures;
+  }
+
+  function recordAuthFailure(ip: string): void {
+    const now = Date.now();
+    const entry = failedAuthByIp.get(ip);
+    if (!entry || now >= entry.resetAt) {
+      failedAuthByIp.set(ip, { count: 1, resetAt: now + 60_000 });
+    } else {
+      entry.count++;
+    }
+  }
+
   function closeRevokedSockets(revocation: {
     memberId?: string;
     tokenHash?: string;
@@ -337,14 +464,104 @@ export function createServer(options: ServerOptions = {}) {
     }
   }
 
+  async function renderPage(
+    req: Request,
+    srv: { url: URL },
+    rootDoc: string,
+  ): Promise<Response> {
+    const actor = await authenticateRequest(req);
+    if (rootToken && !actor) {
+      return renderNotePage(UNAUTHENTICATED_NOTE, 401);
+    }
+
+    const membersDoc = rootToken ? await getMembersDoc() : null;
+    if (rootToken && membersDoc && docPolicies) {
+      try {
+        authorizeRead(actor, membersDoc, rootDoc, docPolicies);
+      } catch (error) {
+        return renderNotePage(
+          error instanceof Error ? error.message : "Access denied",
+          403,
+        );
+      }
+    }
+
+    const [shellRes, docs] = await Promise.all([
+      fetch(new URL("/_shell", srv.url)),
+      store.getAll(),
+    ]);
+
+    if (rootDoc !== "workspace" && !(rootDoc in docs)) {
+      return renderNotePage(`Page "${rootDoc}" not found.`, 404);
+    }
+
+    if (rootToken && sealKey && actor && membersDoc) {
+      docs[MEMBERS_DOC] = projectMembersForActor(
+        membersDoc,
+        actor,
+        rootToken,
+        sealKey,
+      );
+      if (docPolicies) {
+        for (const name of Object.keys(docs)) {
+          try {
+            authorizeRead(actor, membersDoc, name, docPolicies);
+          } catch {
+            delete docs[name];
+          }
+        }
+      }
+    } else {
+      delete docs[MEMBERS_DOC];
+    }
+
+    // Pre-resolve any parameterized doc:// refs referenced in loaded docs
+    for (const value of Object.values(docs)) {
+      if (!isRecord(value)) continue;
+      for (const field of Object.values(value)) {
+        if (!Array.isArray(field)) continue;
+        for (const item of field) {
+          if (!isRecord(item) || typeof item.ref !== "string") continue;
+          if (!item.ref.startsWith("doc://")) continue;
+          const target = item.ref.slice("doc://".length);
+          if (target.includes("?") && !(target in docs)) {
+            const base = parseDocTarget(target).name;
+            if (store.isParameterizedView(base)) {
+              try {
+                docs[target] = await store.get(target);
+              } catch {
+                // ignore invalid query ref
+              }
+            }
+          } else {
+            parseDocRef(item.ref);
+          }
+        }
+      }
+    }
+
+    return renderDocumentsHtml(
+      shellRes,
+      docs,
+      (name) => store.getRevision(name),
+      rootDoc,
+    );
+  }
+
   const server = Bun.serve({
     port: options.port,
     development,
     routes: {
       "/_shell": index,
       "/auth/logout": {
-        POST: (req) =>
-          Response.json(
+        POST: (req) => {
+          if (!isSameOrigin(req)) {
+            return Response.json(
+              { error: "Cross-origin request blocked" },
+              { status: 403 },
+            );
+          }
+          return Response.json(
             { ok: true },
             {
               headers: {
@@ -352,10 +569,17 @@ export function createServer(options: ServerOptions = {}) {
                 "cache-control": "no-store",
               },
             },
-          ),
+          );
+        },
       },
       "/auth/action": {
         POST: async (req) => {
+          if (!isSameOrigin(req)) {
+            return Response.json(
+              { error: "Cross-origin request blocked" },
+              { status: 403 },
+            );
+          }
           if (!rootToken || !sealKey) {
             return Response.json(
               { error: "Auth is disabled (ROOT_TOKEN is not set)" },
@@ -403,6 +627,12 @@ export function createServer(options: ServerOptions = {}) {
               return applied;
             });
 
+            await recordActivity(
+              actor,
+              MEMBERS_DOC,
+              summarizeGroupAction(action),
+            );
+
             return Response.json({
               ok: true,
               ...(result.id ? { id: result.id } : {}),
@@ -422,7 +652,7 @@ export function createServer(options: ServerOptions = {}) {
         },
       },
       "/auth/:token": {
-        GET: async (req) => {
+        GET: async (req, srv) => {
           if (!rootToken) {
             return new Response(null, {
               status: 302,
@@ -430,10 +660,19 @@ export function createServer(options: ServerOptions = {}) {
             });
           }
 
+          const ip = srv.requestIP(req)?.address ?? "local";
+          if (isRateLimited(ip)) {
+            return renderNotePage(
+              "Too many invalid sign-in attempts. Please wait a minute.",
+              429,
+            );
+          }
+
           let token: string;
           try {
             token = decodeURIComponent(req.params.token);
           } catch {
+            recordAuthFailure(ip);
             return renderNotePage(UNAUTHENTICATED_NOTE, 401);
           }
           const secure = isSecureRequest(req);
@@ -468,36 +707,19 @@ export function createServer(options: ServerOptions = {}) {
             });
           }
 
+          recordAuthFailure(ip);
           return renderNotePage(UNAUTHENTICATED_NOTE, 401, {
             "set-cookie": buildClearAuthCookie(secure),
           });
         },
       },
-      "/": async (req, srv) => {
-        const actor = await authenticateRequest(req);
-        if (rootToken && !actor) {
-          return renderNotePage(UNAUTHENTICATED_NOTE, 401);
+      "/": (req, srv) => renderPage(req, srv, "workspace"),
+      "/p/:page": (req, srv) => {
+        const page = req.params.page;
+        if (!VALID_DOC_NAME.test(page) || page === MEMBERS_DOC) {
+          return renderNotePage("Page not found.", 404);
         }
-
-        const [shellRes, docs] = await Promise.all([
-          fetch(new URL("/_shell", srv.url)),
-          store.getAll(),
-        ]);
-
-        if (rootToken && sealKey && actor) {
-          docs[MEMBERS_DOC] = projectMembersForActor(
-            await getMembersDoc(),
-            actor,
-            rootToken,
-            sealKey,
-          );
-        } else {
-          delete docs[MEMBERS_DOC];
-        }
-
-        return renderDocumentsHtml(shellRes, docs, (name) =>
-          store.getRevision(name),
-        );
+        return renderPage(req, srv, page);
       },
       "/mcp": {
         POST: async (req) => {
@@ -530,7 +752,8 @@ export function createServer(options: ServerOptions = {}) {
           const response = await handleMcpMessage(payload, {
             store,
             readDocument: async (doc) => {
-              if (doc === MEMBERS_DOC) {
+              const base = parseDocTarget(doc).name;
+              if (base === MEMBERS_DOC) {
                 if (!rootToken || !sealKey || !actor) {
                   return { authEnabled: false };
                 }
@@ -541,30 +764,44 @@ export function createServer(options: ServerOptions = {}) {
                   sealKey,
                 );
               }
+              if (rootToken && docPolicies) {
+                authorizeRead(actor, await getMembersDoc(), base, docPolicies);
+              }
               return store.get(doc);
             },
             createDocument: async (doc, data) => {
               if (rootToken) {
-                authorizeWrite(actor, await getMembersDoc(), {
-                  kind: "doc-create",
-                  doc,
-                });
+                authorizeWrite(
+                  actor,
+                  await getMembersDoc(),
+                  { kind: "doc-create", doc },
+                  docPolicies,
+                );
               } else if (doc === MEMBERS_DOC) {
                 throw new Error("Set ROOT_TOKEN to enable member management");
               }
-              return store.create(doc, data);
+              const created = await store.create(doc, data);
+              await recordActivity(actor, doc, `created ${doc}`);
+              return created;
             },
             patchDocument: async (doc, patch) => {
               if (rootToken) {
-                authorizeWrite(actor, await getMembersDoc(), {
-                  kind: "doc-patch",
-                  doc,
-                  patch,
-                });
+                authorizeWrite(
+                  actor,
+                  await getMembersDoc(),
+                  { kind: "doc-patch", doc, patch },
+                  docPolicies,
+                );
               } else if (doc === MEMBERS_DOC) {
                 throw new Error("Set ROOT_TOKEN to enable member management");
               }
-              return store.patch(doc, patch);
+              const updated = await store.patch(doc, patch);
+              await recordActivity(
+                actor,
+                doc,
+                `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`,
+              );
+              return updated;
             },
           });
           if (response === null) {
@@ -576,11 +813,24 @@ export function createServer(options: ServerOptions = {}) {
         DELETE: () => new Response(null, { status: 204 }),
       },
       "/ws": async (req, srv) => {
+        if (!isSameOrigin(req)) {
+          return new Response("Cross-origin WebSocket blocked", {
+            status: 403,
+          });
+        }
         const actor = await authenticateRequest(req);
         if (rootToken && !actor) {
           return new Response("Authentication required", { status: 401 });
         }
-        if (srv.upgrade(req, { data: { actor, subscribedMembers: false } })) {
+        if (
+          srv.upgrade(req, {
+            data: {
+              actor,
+              subscribedMembers: false,
+              queryViews: new Map(),
+            },
+          })
+        ) {
           return undefined;
         }
         return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -588,6 +838,7 @@ export function createServer(options: ServerOptions = {}) {
     },
     websocket: {
       data: {} as WsData,
+      sendPings: true,
       open(ws) {
         activeSockets.add(ws);
       },
@@ -603,6 +854,11 @@ export function createServer(options: ServerOptions = {}) {
           parsed = JSON.parse(text);
         } catch {
           sendError(ws, "Invalid JSON payload");
+          return;
+        }
+
+        if (isRecord(parsed) && parsed.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong" }));
           return;
         }
 
@@ -624,7 +880,8 @@ export function createServer(options: ServerOptions = {}) {
         switch (type) {
           case "subscribe": {
             try {
-              if (doc === MEMBERS_DOC) {
+              const target = parseDocTarget(doc);
+              if (target.name === MEMBERS_DOC) {
                 if (!rootToken || !sealKey || !ws.data.actor) {
                   return;
                 }
@@ -650,6 +907,39 @@ export function createServer(options: ServerOptions = {}) {
                     doc: MEMBERS_DOC,
                     rev: currentRev,
                     patch: [{ op: "replace", path: "", value: projected }],
+                  }),
+                );
+                return;
+              }
+
+              if (rootToken && docPolicies) {
+                authorizeRead(
+                  ws.data.actor,
+                  await getMembersDoc(),
+                  target.name,
+                  docPolicies,
+                );
+              }
+
+              if (store.isParameterizedView(target.name)) {
+                const current = await store.get(doc);
+                const currentRev = store.getRevision(target.name);
+                ws.data.queryViews.set(doc, {
+                  baseName: target.name,
+                  lastValue: current,
+                });
+                if (
+                  typeof parsed.rev === "number" &&
+                  parsed.rev === currentRev
+                ) {
+                  return;
+                }
+                ws.send(
+                  JSON.stringify({
+                    type: "patch",
+                    doc,
+                    rev: currentRev,
+                    patch: [{ op: "replace", path: "", value: current }],
                   }),
                 );
                 return;
@@ -685,6 +975,8 @@ export function createServer(options: ServerOptions = {}) {
             if (doc === MEMBERS_DOC) {
               ws.data.subscribedMembers = false;
               ws.data.lastMembersView = undefined;
+            } else if (ws.data.queryViews.has(doc)) {
+              ws.data.queryViews.delete(doc);
             } else {
               ws.unsubscribe(topicFor(doc));
             }
@@ -698,15 +990,21 @@ export function createServer(options: ServerOptions = {}) {
             }
             try {
               if (rootToken) {
-                authorizeWrite(ws.data.actor, await getMembersDoc(), {
-                  kind: "doc-patch",
-                  doc,
-                  patch: parsed.patch,
-                });
+                authorizeWrite(
+                  ws.data.actor,
+                  await getMembersDoc(),
+                  { kind: "doc-patch", doc, patch: parsed.patch },
+                  docPolicies,
+                );
               } else if (doc === MEMBERS_DOC) {
                 throw new Error("Set ROOT_TOKEN to enable member management");
               }
               await store.patch(doc, parsed.patch);
+              await recordActivity(
+                ws.data.actor,
+                doc,
+                `patched ${doc} (${parsed.patch.length} op${parsed.patch.length === 1 ? "" : "s"})`,
+              );
             } catch (error) {
               sendError(
                 ws,
@@ -762,6 +1060,35 @@ export function createServer(options: ServerOptions = {}) {
               patch: delta,
             }),
           );
+        }
+      }
+      return;
+    }
+
+    if (store.isParameterizedView(doc)) {
+      for (const ws of [...activeSockets]) {
+        for (const [target, entry] of ws.data.queryViews) {
+          if (entry.baseName !== doc) continue;
+          void store
+            .get(target)
+            .then((nextVal) => {
+              const delta =
+                entry.lastValue !== undefined
+                  ? diffJson(entry.lastValue, nextVal)
+                  : [{ op: "replace" as const, path: "", value: nextVal }];
+              entry.lastValue = nextVal;
+              if (delta.length > 0 && activeSockets.has(ws)) {
+                ws.send(
+                  JSON.stringify({
+                    type: "patch",
+                    doc: target,
+                    rev,
+                    patch: delta,
+                  }),
+                );
+              }
+            })
+            .catch(() => undefined);
         }
       }
       return;

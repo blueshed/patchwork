@@ -146,20 +146,30 @@ export class ChecklistCard extends HTMLElement {
       const target = event.target as ChecklistItem;
       const index = this.getItems().indexOf(target);
       if (index === -1) return;
-      this.emitPatch([
-        {
-          op: "replace",
-          path: `/items/${index}/done`,
-          value: event.detail.checked,
-        },
-      ]);
+      const itemId = target.getAttribute("id");
+      const ops: JsonPatchOperation[] = [];
+      if (itemId) {
+        ops.push({ op: "test", path: `/items/${index}/id`, value: itemId });
+      }
+      ops.push({
+        op: "replace",
+        path: `/items/${index}/done`,
+        value: event.detail.checked,
+      });
+      this.emitPatch(ops);
     });
 
     this.addEventListener("item-remove", (event) => {
       const target = event.target as ChecklistItem;
       const index = this.getItems().indexOf(target);
       if (index === -1) return;
-      this.emitPatch([{ op: "remove", path: `/items/${index}` }]);
+      const itemId = target.getAttribute("id");
+      const ops: JsonPatchOperation[] = [];
+      if (itemId) {
+        ops.push({ op: "test", path: `/items/${index}/id`, value: itemId });
+      }
+      ops.push({ op: "remove", path: `/items/${index}` });
+      this.emitPatch(ops);
     });
 
     this.addEventListener("doc-patched", (event) => {

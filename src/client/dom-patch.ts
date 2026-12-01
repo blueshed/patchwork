@@ -44,8 +44,12 @@ export function isSafeAttrName(name: string): boolean {
 
 export function parseDocRef(value: unknown): string | null {
   if (typeof value !== "string" || !value.startsWith("doc://")) return null;
-  const name = value.slice("doc://".length);
-  return VALID_DOC_NAME.test(name) ? name : null;
+  const target = value.slice("doc://".length);
+  const qIdx = target.indexOf("?");
+  const name = qIdx === -1 ? target : target.slice(0, qIdx);
+  if (!VALID_DOC_NAME.test(name)) return null;
+  if (qIdx !== -1 && /[\s<>"]/.test(target.slice(qIdx + 1))) return null;
+  return target;
 }
 
 export function resolveItemTag(

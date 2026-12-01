@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0] - 2026-12-01
+
+### Added
+- **Atomic writes & per-document schema validators (`src/store.ts`, `src/views.ts`):** `JsonDocumentStore` now persists JSON files atomically via temp-file + `rename` (`writeFileAtomic`) and supports `defineValidator` / constructor `validators`, with built-in `APP_VALIDATORS` for `welcome` and `checklist`.
+- **Auth & transport hardening (`src/server.ts`, `src/client/dom-sync.ts`):** Same-origin `Origin` checks (`403`) on `POST /auth/action`, `POST /auth/logout`, and `/ws` upgrades; per-IP fixed-window rate limiting (`429`) on failed `/auth/:token` lookups (`maxAuthFailuresPerMinute`); and WebSocket keepalive (`sendPings: true`, `{ type: "ping" }` → `{ type: "pong" }`, 25s client heartbeat).
+- **Array-index conflict guards & auto-resync (`src/client/components/checklist-card.ts`, `src/client/dom-sync.ts`):** Item toggle and remove actions emit `{ op: "test", path: "/items/<idx>/id", value }` before mutating, and `createDomSyncClient` automatically re-subscribes on `"Test operation failed"` errors.
+- **Lightweight activity/audit log (`src/server.ts`, `.gitignore`):** Records every `/ws`, `/mcp`, and `/auth/action` mutation (actor, kind, doc, summary — zero secrets) to `${dataDir}/activity.jsonl` and exposes the latest 50 entries as a live read-only `activity` derived view.
+- **Parameterized paged/filtered views & `bun:sqlite` collection (`src/store.ts`, `src/views.ts`, `src/sqlite-collection.ts`, `src/client/dom-patch.ts`, `src/server.ts`):** Added `parseDocTarget`, `parameterized` views, built-in `checklist-page?page=&limit=&q=&done=` live view across SSR, `/ws`, and `/mcp`, plus `SqliteCollection` (`bun:sqlite` WAL mode) for larger paged datasets.
+- **Multi-page SSR routing (`src/server.ts`):** Added `GET /p/:page` rendering any valid document (except `members`) as the root `<main data-doc="<page>">` with recursive Light DOM hydration, `data-rev`, and `authorizeRead` enforcement.
+- **Per-document access policies (`src/auth.ts`, `src/server.ts`):** Added `AccessRule`, `DocPolicy`, `DocPolicies`, and `authorizeRead` alongside `authorizeWrite`, wired via `ServerOptions.docPolicies` across SSR, `/p/:page`, `/ws`, and `/mcp`.
+
+### Changed
+- Updated `readme.md` to document open vs. link-auth mode (`ROOT_TOKEN`, `AUTH_TOKEN`), `authorizeRead`/`authorizeWrite` & `docPolicies`, Members modal + Sign out, `data-rev` handshake, `/p/:page` routing, parameterized views, `SqliteCollection`, `activity` log, and transport hardening.
+
 ## [0.8.3] - 2026-12-01
 
 ### Changed

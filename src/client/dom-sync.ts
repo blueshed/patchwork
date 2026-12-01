@@ -56,6 +56,7 @@ export function createDomSyncClient(
 
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
 
   const elementsByDoc = new Map<string, Set<SyncTarget>>();
@@ -158,6 +159,10 @@ export function createDomSyncClient(
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (pingTimer !== null) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
     socket?.close();
     socket = null;
   };
@@ -173,6 +178,10 @@ export function createDomSyncClient(
     socket = ws;
 
     ws.addEventListener("open", () => {
+      if (pingTimer !== null) clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        sendJson({ type: "ping" });
+      }, 25_000);
       for (const doc of elementsByDoc.keys()) {
         if (ws.readyState !== WebSocket.OPEN) break;
         sendSubscribe(doc, commonRevFor(doc));
@@ -231,14 +240,17 @@ export function createDomSyncClient(
         ) {
           close();
           onRevoked?.(payload.reason);
+        } else if (payload.type === "pong") {
+          return;
         } else if (
           payload.type === "error" &&
           typeof payload.error === "string"
         ) {
-          onError?.(
-            payload.error,
-            typeof payload.doc === "string" ? payload.doc : undefined,
-          );
+          const errDoc = typeof payload.doc === "string" ? payload.doc : undefined;
+          if (errDoc && payload.error.includes("Test operation failed") && elementsByDoc.has(errDoc)) {
+            sendSubscribe(errDoc);
+          }
+          onError?.(payload.error, errDoc);
         }
       } catch (error) {
         onError?.(
@@ -248,6 +260,10 @@ export function createDomSyncClient(
     });
 
     ws.addEventListener("close", (event) => {
+      if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
       if (event.code === 4001) {
         closed = true;
         return;

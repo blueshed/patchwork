@@ -19,3 +19,11 @@
 {"id":19,"title":"Implement link-based auth, members document with AES-GCM sealed links, agent links, and single authorizeWrite trust function","status":"done","created_at":"2026-11-30"}
 {"id":20,"title":"Add POST /auth/logout and Sign out button to Members modal footer","status":"done","created_at":"2026-12-01"}
 {"id":21,"title":"Run app open when ROOT_TOKEN is unset while keeping members.json protected","status":"done","created_at":"2026-12-01"}
+{"id":22,"title":"Update readme.md to document link-based auth (ROOT_TOKEN/AUTH_TOKEN), authorizeWrite trust rules, data-rev handshake, and Members modal","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":23,"title":"Harden auth & transport: Origin check on /auth/* and /ws upgrades, rate limit failed /auth/:token lookups, and WebSocket ping/pong keepalive","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":24,"title":"Make document writes crash-safe (atomic temp-file + rename) and add optional per-document schema validation hooks in JsonDocumentStore","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":25,"title":"Prevent array-index race conditions by emitting RFC 6902 test guards on item IDs in components and resyncing cleanly on conflict","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":26,"title":"Add lightweight activity/audit log recording actor (member or agent label), doc, and patch summary, exposed as a read-only derived view","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":27,"title":"Add parameterized paged/filtered views (e.g. ?page=&limit=&q=) with optional bun:sqlite backing for large collections","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":28,"title":"Support multi-page SSR routing (e.g. /:page bound to workspace documents) sharing the same single /ws connection","status":"done","priority":"low","created_at":"2026-12-01"}
+{"id":29,"title":"Extend single authorizeWrite/read trust function with optional per-document visibility or owner-only write rules","status":"done","priority":"low","created_at":"2026-12-01"}

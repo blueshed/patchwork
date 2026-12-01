@@ -39,6 +39,7 @@ import {
   unsealToken,
 } from "./auth.ts";
 import { createServer } from "./server.ts";
+import { SqliteCollection } from "./sqlite-collection.ts";
 import { JsonDocumentStore } from "./store.ts";
 
 class FakeElement extends EventTarget implements DomElementLike {
@@ -1979,6 +1980,434 @@ describe("auth & trust rules", async () => {
       expect(linkRes.headers.get("location")).toBe("/");
     } finally {
       openServer.stop(true);
+    }
+  });
+});
+
+describe("production hardening, audit log, paging, routing & policies", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hello-v09-"));
+  const ROOT_TOKEN = "v09-bdfl-secret";
+
+  await Bun.write(
+    join(dir, "welcome.json"),
+    JSON.stringify({ greeting: "Hello v0.9", toastCount: 1 }, null, 2),
+  );
+  await Bun.write(
+    join(dir, "checklist.json"),
+    JSON.stringify(
+      {
+        title: "Roadmap",
+        items: [
+          { id: "a", text: "Alpha bun task", done: true },
+          { id: "b", text: "Beta task", done: false },
+          { id: "c", text: "Gamma bun task", done: false },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  await Bun.write(
+    join(dir, "workspace.json"),
+    JSON.stringify(
+      {
+        cards: [
+          { tag: "hello-greeting", ref: "doc://welcome" },
+          { tag: "div", ref: "doc://checklist-page?page=1&limit=2" },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  await Bun.write(
+    join(dir, "board.json"),
+    JSON.stringify(
+      {
+        cards: [{ tag: "hello-greeting", ref: "doc://welcome" }],
+      },
+      null,
+      2,
+    ),
+  );
+  await Bun.write(
+    join(dir, "secret.json"),
+    JSON.stringify({ note: "Top secret BDFL config" }, null, 2),
+  );
+
+  const server = createServer({
+    port: 0,
+    development: true,
+    dataDir: dir,
+    rootToken: ROOT_TOKEN,
+    maxAuthFailuresPerMinute: 3,
+    docPolicies: {
+      secret: { read: "bdfl", write: "bdfl" },
+    },
+  });
+
+  afterAll(async () => {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const signIn = async (tokenOrLink: string): Promise<string> => {
+    const path = tokenOrLink.startsWith("/auth/")
+      ? tokenOrLink
+      : `/auth/${tokenOrLink}`;
+    const res = await fetch(new URL(path, server.url), { redirect: "manual" });
+    expect(res.status).toBe(302);
+    return (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+  };
+
+  const bdflCookie = await signIn(ROOT_TOKEN);
+
+  // Invite a regular member (Alice)
+  const invRes = await fetch(new URL("/auth/action", server.url), {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: bdflCookie },
+    body: JSON.stringify({ kind: "invite", name: "Alice" }),
+  });
+  const aliceLink = String(((await invRes.json()) as { link: string }).link);
+  const aliceCookie = await signIn(aliceLink);
+
+  test("enforces same-origin Origin checks, /auth/:token rate limiting, and WS ping/pong (#23)", async () => {
+    // Cross-origin blocked on /auth/action, /auth/logout, and /ws
+    expect(
+      (
+        await fetch(new URL("/auth/action", server.url), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: bdflCookie,
+            origin: "https://evil.example",
+          },
+          body: JSON.stringify({ kind: "invite", name: "CSRF" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(new URL("/auth/logout", server.url), {
+          method: "POST",
+          headers: { cookie: bdflCookie, origin: "https://evil.example" },
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await fetch(new URL("/ws", server.url), {
+          headers: { cookie: bdflCookie, origin: "https://evil.example" },
+        })
+      ).status,
+    ).toBe(403);
+
+    // WS ping -> pong keepalive
+    const ws = await openSocket(server.url, bdflCookie);
+    try {
+      const pongWait = nextMessage(ws, (m) => m.type === "pong");
+      ws.send(JSON.stringify({ type: "ping" }));
+      expect((await pongWait).type).toBe("pong");
+    } finally {
+      ws.close();
+    }
+
+    // Rate limit after 3 failed /auth/:token attempts
+    for (let i = 0; i < 3; i++) {
+      const bad = await fetch(new URL(`/auth/wrong-${i}`, server.url), {
+        redirect: "manual",
+      });
+      expect(bad.status).toBe(401);
+    }
+    const limited = await fetch(new URL("/auth/wrong-4", server.url), {
+      redirect: "manual",
+    });
+    expect(limited.status).toBe(429);
+  });
+
+  test("validates schemas before atomic writes and auto-resyncs on test conflict (#24, #25)", async () => {
+    // Invalid patch rejected by welcome validator without modifying file
+    const badPatch = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "welcome",
+            patch: [{ op: "replace", path: "/toastCount", value: "not-a-number" }],
+          },
+        },
+      },
+      { cookie: bdflCookie },
+    );
+    expect((badPatch.json?.result as { isError?: boolean }).isError).toBe(true);
+    expect(
+      (badPatch.json?.result as { content: Array<{ text: string }> }).content[0]!
+        .text,
+    ).toContain("toastCount must be a number");
+
+    // Test guard failure rejects conflicting index write and triggers auto-resync in createDomSyncClient
+    const wsUrl = new URL("/ws", server.url);
+    wsUrl.protocol = "ws:";
+    const cardEl = new FakeElement("checklist-card");
+    cardEl.setAttribute("data-doc", "checklist");
+    cardEl.setAttribute("data-item-tag", "checklist-item");
+
+    let snapshotCount = 0;
+    let resolveResync!: () => void;
+    const resynced = new Promise<void>((r) => {
+      resolveResync = r;
+    });
+    cardEl.addEventListener("doc-patched", (event) => {
+      if ((event as CustomEvent<DocPatchedEventDetail>).detail.isSnapshot) {
+        snapshotCount++;
+        if (snapshotCount === 2) resolveResync();
+      }
+    });
+
+    const errors: string[] = [];
+    const client = createDomSyncClient(wsUrl.toString(), {
+      headers: { cookie: bdflCookie },
+      onError(msg) {
+        errors.push(msg);
+      },
+    });
+    try {
+      client.attach(cardEl, "checklist");
+      // Wait for initial snapshot
+      await new Promise<void>((r) => {
+        if (snapshotCount >= 1) r();
+        else
+          cardEl.addEventListener("doc-patched", () => r(), { once: true });
+      });
+
+      // Send stale index patch with test guard on wrong ID -> fails and triggers automatic resync snapshot!
+      client.sendPatch("checklist", [
+        { op: "test", path: "/items/0/id", value: "wrong-id" },
+        { op: "replace", path: "/items/0/done", value: false },
+      ]);
+      await resynced;
+      expect(snapshotCount).toBe(2);
+      expect(errors[0]).toContain("Test operation failed");
+    } finally {
+      client.close();
+    }
+  });
+
+  test("records audit activity view & JSONL log without leaking secrets (#26)", async () => {
+    const ws = await openSocket(server.url, bdflCookie);
+    try {
+      const actSnap = nextMessage(ws, (m) => m.doc === "activity");
+      ws.send(JSON.stringify({ type: "subscribe", doc: "activity" }));
+      const initialAct = await actSnap;
+      expect(initialAct.doc).toBe("activity");
+
+      const actDelta = nextMessage(ws, (m) => m.doc === "activity");
+      ws.send(
+        JSON.stringify({
+          type: "patch",
+          doc: "welcome",
+          patch: [{ op: "replace", path: "/greeting", value: "Audited!" }],
+        }),
+      );
+      await actDelta;
+
+      const logText = await Bun.file(join(dir, "activity.jsonl")).text();
+      expect(logText).toContain("invite Alice");
+      expect(logText).toContain("patched welcome");
+      expect(logText).not.toContain(ROOT_TOKEN);
+      expect(logText).not.toContain(aliceLink);
+    } finally {
+      ws.close();
+    }
+  });
+
+  test("supports parameterized paged/filtered views on SSR, /ws, /mcp and SqliteCollection (#27)", async () => {
+    // SSR pre-resolves doc://checklist-page?page=1&limit=2
+    const html = await (
+      await fetch(server.url, { headers: { cookie: bdflCookie } })
+    ).text();
+    expect(html).toContain('data-doc="checklist-page?page=1&amp;limit=2"');
+    expect(html).toContain('total="3"');
+    expect(html).toContain('total-pages="2"');
+
+    // MCP query view filtering
+    const mcpQuery = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "get_document",
+          arguments: { doc: "checklist-page?q=bun&page=1&limit=1" },
+        },
+      },
+      { cookie: bdflCookie },
+    );
+    const page1 = JSON.parse(
+      (mcpQuery.json?.result as { content: Array<{ text: string }> }).content[0]!
+        .text,
+    ) as { total: number; totalPages: number; items: Array<{ id: string }> };
+    expect(page1.total).toBe(2);
+    expect(page1.totalPages).toBe(2);
+    expect(page1.items.map((i) => i.id)).toEqual(["a"]);
+
+    // Live /ws delta on parameterized query subscription when checklist changes
+    const ws = await openSocket(server.url, bdflCookie);
+    try {
+      const target = "checklist-page?q=bun&page=1&limit=5";
+      const snap = nextMessage(ws, (m) => m.doc === target);
+      ws.send(JSON.stringify({ type: "subscribe", doc: target }));
+      await snap;
+
+      const delta = nextMessage(ws, (m) => m.doc === target);
+      ws.send(
+        JSON.stringify({
+          type: "patch",
+          doc: "checklist",
+          patch: [
+            {
+              op: "add",
+              path: "/items/-",
+              value: { id: "d", text: "Delta bun item", done: false },
+            },
+          ],
+        }),
+      );
+      const deltaMsg = await delta;
+      expect(JSON.stringify(deltaMsg.patch)).toContain("Delta bun item");
+      ws.send(JSON.stringify({ type: "unsubscribe", doc: target }));
+    } finally {
+      ws.close();
+    }
+
+    // SqliteCollection handles hundreds of rows with fast SQL LIMIT/OFFSET/WHERE
+    const col = new SqliteCollection<{ id: string; title: string; tag: string }>();
+    try {
+      const batch = Array.from({ length: 250 }, (_, i) => ({
+        id: `row-${i + 1}`,
+        title: i % 10 === 0 ? `Priority item ${i + 1}` : `Regular item ${i + 1}`,
+        tag: i % 2 === 0 ? "even" : "odd",
+      }));
+      col.upsertMany(batch);
+      expect(col.count()).toBe(250);
+      expect(col.get("row-1")?.title).toBe("Priority item 1");
+
+      const p2 = col.queryPage(new URLSearchParams("page=2&limit=10&q=priority"));
+      expect(p2.total).toBe(25);
+      expect(p2.totalPages).toBe(3);
+      expect(p2.page).toBe(2);
+      expect(p2.items).toHaveLength(10);
+      expect(p2.items[0]!.id).toBe("row-101");
+
+      expect(col.delete("row-1")).toBe(true);
+      expect(col.count()).toBe(249);
+    } finally {
+      col.close();
+    }
+  });
+
+  test("supports multi-page SSR routing (/p/:page) and per-document policies (#28, #29)", async () => {
+    // /p/board renders board.json recursively
+    const boardRes = await fetch(new URL("/p/board", server.url), {
+      headers: { cookie: aliceCookie },
+    });
+    expect(boardRes.status).toBe(200);
+    const boardHtml = await boardRes.text();
+    expect(boardHtml).toContain('<main data-doc="board"');
+    expect(boardHtml).toContain('greeting="Audited!"');
+
+    // Missing page & /p/members return 404
+    expect(
+      (await fetch(new URL("/p/nope", server.url), { headers: { cookie: aliceCookie } }))
+        .status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(new URL("/p/members", server.url), {
+          headers: { cookie: bdflCookie },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Per-doc policy: BDFL can read & write "secret", Alice cannot via /p/secret, /ws, or /mcp
+    expect(
+      (
+        await fetch(new URL("/p/secret", server.url), {
+          headers: { cookie: bdflCookie },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(new URL("/p/secret", server.url), {
+          headers: { cookie: aliceCookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    const aliceMcpRead = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_document", arguments: { doc: "secret" } },
+      },
+      { cookie: aliceCookie },
+    );
+    expect((aliceMcpRead.json?.result as { isError?: boolean }).isError).toBe(true);
+
+    const aliceMcpWrite = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "secret",
+            patch: [{ op: "replace", path: "/note", value: "Leaked" }],
+          },
+        },
+      },
+      { cookie: aliceCookie },
+    );
+    expect((aliceMcpWrite.json?.result as { isError?: boolean }).isError).toBe(true);
+
+    const bdflMcpWrite = await mcpPost(
+      server.url,
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "patch_document",
+          arguments: {
+            doc: "secret",
+            patch: [{ op: "replace", path: "/note", value: "Updated by BDFL" }],
+          },
+        },
+      },
+      { cookie: bdflCookie },
+    );
+    expect((bdflMcpWrite.json?.result as { isError?: boolean }).isError).toBeUndefined();
+
+    // Alice also blocked on /ws subscribe to "secret"
+    const aliceWs = await openSocket(server.url, aliceCookie);
+    try {
+      const errWait = nextMessage(aliceWs, (m) => m.type === "error");
+      aliceWs.send(JSON.stringify({ type: "subscribe", doc: "secret" }));
+      expect(String((await errWait).error)).toContain("Read access denied");
+    } finally {
+      aliceWs.close();
     }
   });
 });
