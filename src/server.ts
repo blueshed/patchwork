@@ -19,6 +19,7 @@ import {
   type DocPolicies,
   type GroupAction,
   type MembersDocument,
+  type PresenceSnapshot,
 } from "./auth.ts";
 import {
   applyPatchToElement,
@@ -369,6 +370,69 @@ export function createServer(options: ServerOptions = {}) {
   const activeSockets = new Set<Bun.ServerWebSocket<WsData>>();
   const failedAuthByIp = new Map<string, { count: number; resetAt: number }>();
   let membersQueue: Promise<unknown> = Promise.resolve();
+  let membersViewRev = 0;
+
+  function collectPresence(): PresenceSnapshot {
+    const memberSessions = new Map<string, number>();
+    const agentSessions = new Map<string, number>();
+    for (const ws of activeSockets) {
+      const actor = ws.data.actor;
+      if (!actor) continue;
+      if (actor.isAgent && actor.agentId) {
+        agentSessions.set(
+          actor.agentId,
+          (agentSessions.get(actor.agentId) ?? 0) + 1,
+        );
+      } else {
+        memberSessions.set(
+          actor.memberId,
+          (memberSessions.get(actor.memberId) ?? 0) + 1,
+        );
+      }
+    }
+    return { memberSessions, agentSessions };
+  }
+
+  async function broadcastMembersView(
+    membersDoc?: MembersDocument,
+  ): Promise<void> {
+    if (!rootToken || !sealKey) return;
+    const doc = membersDoc ?? (await getMembersDoc());
+    const presence = collectPresence();
+    const rev = membersViewRev;
+    for (const ws of [...activeSockets]) {
+      const actor = ws.data.actor;
+      if (!ws.data.subscribedMembers || !actor) continue;
+      const stillActive =
+        (actor.isBdfl && !actor.isAgent) ||
+        doc.members.some(
+          (m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash),
+        ) ||
+        doc.agents.some((a) => hashesEqual(a.tokenHash, actor.tokenHash));
+      if (!stillActive) continue;
+      const nextView = projectMembersForActor(
+        doc,
+        actor,
+        rootToken,
+        sealKey,
+        presence,
+      );
+      const delta = ws.data.lastMembersView
+        ? diffJson(ws.data.lastMembersView, nextView)
+        : [{ op: "replace" as const, path: "", value: nextView }];
+      ws.data.lastMembersView = nextView;
+      if (delta.length > 0 && activeSockets.has(ws)) {
+        ws.send(
+          JSON.stringify({
+            type: "patch",
+            doc: MEMBERS_DOC,
+            rev,
+            patch: delta,
+          }),
+        );
+      }
+    }
+  }
 
   function enqueueMembersOp<T>(fn: () => Promise<T>): Promise<T> {
     const next = membersQueue.catch(() => undefined).then(fn);
@@ -501,6 +565,7 @@ export function createServer(options: ServerOptions = {}) {
         actor,
         rootToken,
         sealKey,
+        collectPresence(),
       );
       if (docPolicies) {
         for (const name of Object.keys(docs)) {
@@ -543,7 +608,8 @@ export function createServer(options: ServerOptions = {}) {
     return renderDocumentsHtml(
       shellRes,
       docs,
-      (name) => store.getRevision(name),
+      (name) =>
+        name === MEMBERS_DOC ? membersViewRev : store.getRevision(name),
       rootDoc,
     );
   }
@@ -762,6 +828,7 @@ export function createServer(options: ServerOptions = {}) {
                   actor,
                   rootToken,
                   sealKey,
+                  collectPresence(),
                 );
               }
               if (rootToken && docPolicies) {
@@ -841,9 +908,17 @@ export function createServer(options: ServerOptions = {}) {
       sendPings: true,
       open(ws) {
         activeSockets.add(ws);
+        if (rootToken && ws.data.actor) {
+          membersViewRev += 1;
+          void broadcastMembersView();
+        }
       },
       close(ws) {
         activeSockets.delete(ws);
+        if (rootToken && ws.data.actor) {
+          membersViewRev += 1;
+          void broadcastMembersView();
+        }
       },
       async message(ws, raw) {
         const text =
@@ -886,12 +961,13 @@ export function createServer(options: ServerOptions = {}) {
                   return;
                 }
                 const membersDoc = await getMembersDoc();
-                const currentRev = store.getRevision(MEMBERS_DOC);
+                const currentRev = membersViewRev;
                 const projected = projectMembersForActor(
                   membersDoc,
                   ws.data.actor,
                   rootToken,
                   sealKey,
+                  collectPresence(),
                 );
                 ws.data.subscribedMembers = true;
                 ws.data.lastMembersView = projected;
@@ -1027,41 +1103,8 @@ export function createServer(options: ServerOptions = {}) {
 
   store.subscribe((doc, patch, value, rev) => {
     if (doc === MEMBERS_DOC) {
-      if (!rootToken || !sealKey) return;
-      const membersDoc = value as MembersDocument;
-      for (const ws of [...activeSockets]) {
-        const actor = ws.data.actor;
-        if (!ws.data.subscribedMembers || !actor) continue;
-        const stillActive =
-          (actor.isBdfl && !actor.isAgent) ||
-          membersDoc.members.some(
-            (m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash),
-          ) ||
-          membersDoc.agents.some((a) =>
-            hashesEqual(a.tokenHash, actor.tokenHash),
-          );
-        if (!stillActive) continue;
-        const nextView = projectMembersForActor(
-          membersDoc,
-          actor,
-          rootToken,
-          sealKey,
-        );
-        const delta = ws.data.lastMembersView
-          ? diffJson(ws.data.lastMembersView, nextView)
-          : [{ op: "replace" as const, path: "", value: nextView }];
-        ws.data.lastMembersView = nextView;
-        if (delta.length > 0) {
-          ws.send(
-            JSON.stringify({
-              type: "patch",
-              doc: MEMBERS_DOC,
-              rev,
-              patch: delta,
-            }),
-          );
-        }
-      }
+      membersViewRev += 1;
+      void broadcastMembersView(value as MembersDocument);
       return;
     }
 

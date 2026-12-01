@@ -1903,6 +1903,146 @@ describe("auth & trust rules", async () => {
     ).toThrow("Authentication required");
   });
 
+  test("projects transient live presence onto members without persisting it to disk", async () => {
+    const { cookie: bdflCookie } = await signInLink(ROOT_TOKEN);
+    const inv = await action(bdflCookie, { kind: "invite", name: "PresenceAlice" });
+    expect(inv.status).toBe(200);
+    const aliceId = String(inv.json.id);
+    const { cookie: aliceCookie } = await signInLink(String(inv.json.link));
+
+    const agentCreated = await action(aliceCookie, {
+      kind: "create-agent",
+      label: "PresenceBot",
+    });
+    expect(agentCreated.status).toBe(200);
+    const agentId = String(agentCreated.json.id);
+    const { cookie: agentCookie } = await signInLink(String(agentCreated.json.link));
+
+    // Before any WS connects, SSR & MCP show 0 online
+    const ssrBefore = await fetch(server.url, {
+      headers: { cookie: bdflCookie },
+    });
+    expect(await ssrBefore.text()).toContain('online-count="0"');
+
+    // BDFL connects and subscribes to members -> sees self online (1 session)
+    const bdflWs = await openSocket(server.url, bdflCookie);
+    let aliceWs1: WebSocket | undefined;
+    let aliceWs2: WebSocket | undefined;
+    let agentWs: WebSocket | undefined;
+    try {
+      const initPromise = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      bdflWs.send(JSON.stringify({ type: "subscribe", doc: "members" }));
+      const initMsg = await initPromise;
+      const initPatch = initMsg.patch as Array<{ op: string; path: string; value: Record<string, unknown> }>;
+      expect(initPatch[0]?.op).toBe("replace");
+      expect(initPatch[0]?.path).toBe("");
+      let state = initPatch[0]!.value;
+      expect(state.onlineCount).toBe(1);
+      const findMember = (s: Record<string, unknown>, id: string) =>
+        (s.members as Array<Record<string, unknown>>).find((m) => m.id === id)!;
+      const findAgent = (s: Record<string, unknown>, id: string) =>
+        (s.agents as Array<Record<string, unknown>>).find((a) => a.id === id)!;
+
+      expect(findMember(state, "bdfl").online).toBe(true);
+      expect(findMember(state, "bdfl").sessions).toBe(1);
+      expect(findMember(state, aliceId).online).toBe(false);
+      expect(findMember(state, aliceId).sessions).toBe(0);
+
+      // Alice opens 1st tab -> BDFL gets minimal RFC 6902 diff
+      const aliceJoin1 = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      aliceWs1 = await openSocket(server.url, aliceCookie);
+      state = applyPatch(state, (await aliceJoin1).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(state.onlineCount).toBe(2);
+      expect(findMember(state, aliceId).online).toBe(true);
+      expect(findMember(state, aliceId).sessions).toBe(1);
+
+      // Alice opens 2nd tab -> sessions increments to 2, onlineCount stays 2
+      const aliceJoin2 = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      aliceWs2 = await openSocket(server.url, aliceCookie);
+      state = applyPatch(state, (await aliceJoin2).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(state.onlineCount).toBe(2);
+      expect(findMember(state, aliceId).sessions).toBe(2);
+
+      // Agent opens WS -> agent online=true, member onlineCount stays 2
+      const agentJoin = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      agentWs = await openSocket(server.url, agentCookie);
+      state = applyPatch(state, (await agentJoin).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(state.onlineCount).toBe(2);
+      expect(findAgent(state, agentId).online).toBe(true);
+      expect(findAgent(state, agentId).sessions).toBe(1);
+
+      // MCP view also reflects live transient presence
+      const mcpView = await readMembersView(bdflCookie);
+      expect(mcpView.onlineCount).toBe(2);
+      expect(findMember(mcpView, aliceId).online).toBe(true);
+      expect(findMember(mcpView, aliceId).sessions).toBe(2);
+      expect(findAgent(mcpView, agentId).online).toBe(true);
+
+      // Closing Alice's 2nd tab drops sessions to 1 (still online)
+      const aliceLeave1 = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      aliceWs2.close();
+      state = applyPatch(state, (await aliceLeave1).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(state.onlineCount).toBe(2);
+      expect(findMember(state, aliceId).online).toBe(true);
+      expect(findMember(state, aliceId).sessions).toBe(1);
+
+      // Closing Alice's 1st tab marks her offline and drops onlineCount to 1
+      const aliceLeave2 = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      aliceWs1.close();
+      state = applyPatch(state, (await aliceLeave2).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(state.onlineCount).toBe(1);
+      expect(findMember(state, aliceId).online).toBe(false);
+      expect(findMember(state, aliceId).sessions).toBe(0);
+
+      // Closing agent WS marks agent offline
+      const agentLeave = nextMessage(
+        bdflWs,
+        (m) => m.type === "patch" && m.doc === "members",
+      );
+      agentWs.close();
+      state = applyPatch(state, (await agentLeave).patch as JsonPatchOperation[]) as Record<string, unknown>;
+      expect(findAgent(state, agentId).online).toBe(false);
+      expect(findAgent(state, agentId).sessions).toBe(0);
+
+      // Disk data/members.json remains completely free of transient presence fields
+      const onDisk = JSON.parse(
+        await Bun.file(join(dir, "members.json")).text(),
+      ) as Record<string, unknown>;
+      expect(onDisk.onlineCount).toBeUndefined();
+      for (const m of onDisk.members as Array<Record<string, unknown>>) {
+        expect(m.online).toBeUndefined();
+        expect(m.sessions).toBeUndefined();
+      }
+      for (const a of onDisk.agents as Array<Record<string, unknown>>) {
+        expect(a.online).toBeUndefined();
+        expect(a.sessions).toBeUndefined();
+      }
+    } finally {
+      aliceWs1?.close();
+      aliceWs2?.close();
+      agentWs?.close();
+      bdflWs.close();
+    }
+  });
+
   test("runs completely open when ROOT_TOKEN is unset without leaking members.json", async () => {
     const openServer = createServer({
       port: 0,

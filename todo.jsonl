@@ -27,3 +27,4 @@
 {"id":27,"title":"Add parameterized paged/filtered views (e.g. ?page=&limit=&q=) with optional bun:sqlite backing for large collections","status":"done","priority":"medium","created_at":"2026-12-01"}
 {"id":28,"title":"Support multi-page SSR routing (e.g. /:page bound to workspace documents) sharing the same single /ws connection","status":"done","priority":"low","created_at":"2026-12-01"}
 {"id":29,"title":"Extend single authorizeWrite/read trust function with optional per-document visibility or owner-only write rules","status":"done","priority":"low","created_at":"2026-12-01"}
+{"id":30,"title":"Project transient live WebSocket presence (online, sessions, onlineCount) onto members view without persisting to members.json","status":"done","created_at":"2026-12-01"}

@@ -14,6 +14,7 @@ interface PendingReasonAction {
 }
 
 export class MembersCard extends HTMLElement {
+  private triggerDotEl: HTMLSpanElement;
   private triggerLabelEl: HTMLSpanElement;
   private triggerCountEl: HTMLElement;
   private triggerBtnEl: HTMLElement;
@@ -55,6 +56,20 @@ export class MembersCard extends HTMLElement {
         display: inline-flex;
         align-items: center;
         gap: var(--wa-space-2xs);
+      }
+
+      .presence-dot {
+        display: inline-block;
+        width: 0.5rem;
+        height: 0.5rem;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background: var(--wa-color-neutral-border-normal, #cbd5e1);
+      }
+
+      .presence-dot.online {
+        background: var(--wa-color-success-fill-loud, #22c55e);
+        box-shadow: 0 0 0 2px var(--wa-color-success-fill-quiet, rgba(34, 197, 94, 0.2));
       }
 
       wa-dialog {
@@ -186,12 +201,18 @@ export class MembersCard extends HTMLElement {
 
     const triggerInner = document.createElement("span");
     triggerInner.className = "trigger-inner";
+    this.triggerDotEl = document.createElement("span");
+    this.triggerDotEl.className = "presence-dot";
     this.triggerLabelEl = document.createElement("span");
     this.triggerLabelEl.textContent = "Members";
     this.triggerCountEl = document.createElement("wa-badge");
     this.triggerCountEl.setAttribute("variant", "neutral");
     this.triggerCountEl.setAttribute("pill", "");
-    triggerInner.append(this.triggerLabelEl, this.triggerCountEl);
+    triggerInner.append(
+      this.triggerDotEl,
+      this.triggerLabelEl,
+      this.triggerCountEl,
+    );
 
     this.triggerBtnEl.append(triggerIcon, triggerInner);
     this.triggerBtnEl.addEventListener("click", () => {
@@ -488,8 +509,18 @@ export class MembersCard extends HTMLElement {
       (el) => el.getAttribute("slot") === "agents",
     );
 
+    const onlineCount = Number(this.getAttribute("online-count") ?? "0") || 0;
+    this.triggerDotEl.classList.toggle("online", onlineCount > 0);
+    this.triggerDotEl.title = `${onlineCount} of ${memberEls.length} online`;
     this.triggerLabelEl.textContent = viewerName || "Members";
-    this.triggerCountEl.textContent = String(memberEls.length);
+    this.triggerCountEl.textContent =
+      onlineCount > 0
+        ? `${onlineCount}/${memberEls.length}`
+        : String(memberEls.length);
+    this.triggerCountEl.setAttribute(
+      "variant",
+      onlineCount > 0 ? "success" : "neutral",
+    );
     this.triggerBtnEl.setAttribute(
       "variant",
       viewerReadOnly ? "warning" : "neutral",
@@ -532,9 +563,19 @@ export class MembersCard extends HTMLElement {
       const top = document.createElement("div");
       top.className = "row-top";
 
+      const isOnline = el.hasAttribute("online");
+      const sessions = Number(el.getAttribute("sessions") ?? "0") || 0;
+
       const nameWrap = document.createElement("div");
       nameWrap.className = "row-name";
-      nameWrap.textContent = isSelf ? `${name} (you)` : name;
+      const dot = document.createElement("span");
+      dot.className = isOnline ? "presence-dot online" : "presence-dot";
+      dot.title = isOnline
+        ? sessions > 1
+          ? `Online (${sessions} tabs)`
+          : "Online"
+        : "Offline";
+      nameWrap.append(dot, document.createTextNode(isSelf ? `${name} (you)` : name));
 
       if (isBdfl) {
         const b = document.createElement("wa-badge");
@@ -682,12 +723,20 @@ export class MembersCard extends HTMLElement {
 
         const top = document.createElement("div");
         top.className = "row-top";
+        const agentOnline = el.hasAttribute("online");
         const nameWrap = document.createElement("div");
         nameWrap.className = "row-name";
-        nameWrap.textContent =
-          viewerIsBdfl && ownerName && ownerName !== viewerName
-            ? `${label} (${ownerName})`
-            : label;
+        const dot = document.createElement("span");
+        dot.className = agentOnline ? "presence-dot online" : "presence-dot";
+        dot.title = agentOnline ? "Online" : "Offline";
+        nameWrap.append(
+          dot,
+          document.createTextNode(
+            viewerIsBdfl && ownerName && ownerName !== viewerName
+              ? `${label} (${ownerName})`
+              : label,
+          ),
+        );
         top.append(nameWrap);
         row.append(top);
 

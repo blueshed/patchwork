@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1] - 2026-12-01
+
+### Added
+- **Transient live presence on `members` (`src/auth.ts`, `src/server.ts`, `src/client/components/members-card.ts`):** Derived active `/ws` session counts per member and agent via `collectPresence()` / `PresenceSnapshot` and projected `onlineCount`, `online`, and `sessions` onto the viewer-scoped `members` document (SSR, live RFC 6902 `/ws` diffs, and `/mcp`) without ever writing presence to `data/members.json`. Added live green/offline presence indicators and `online/total` badge to `<members-card>`.
+
 ## [0.9.0] - 2026-12-01
 
 ### Added
