@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2026-12-01
+
+### Changed
+- **Clean `src/core/` vs. `src/app/` architectural split:** Extracted the entire reusable, domain-agnostic live web runtime into `src/core/` (zero imports from `src/app/`) and moved domain views, HTML shell, styles, and UI components into `src/app/`.
+- **Decomposed monolithic `src/server.ts` (1,159 LOC -> 31 LOC):** Split server responsibilities into focused core modules: `src/core/ssr.ts` (Light DOM `HtmlNode` + `HTMLRewriter`), `src/core/activity.ts` (JSONL audit log + `activity` view), `src/core/ws-hub.ts` (multiplexed `/ws`, presence, query views, revocation), and `src/core/server.ts` (`createAppServer`). `src/server.ts` is now a thin app entrypoint wiring `src/app/` into `createAppServer`.
+- Moved built-in `<members-card>` into `src/core/client/members-card.ts` and updated `package.json` `mcp` script to `bun src/core/mcp.ts`.
+
 ## [0.9.1] - 2026-12-01
 
 ### Added

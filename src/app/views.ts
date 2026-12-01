@@ -1,5 +1,5 @@
-import { isRecord } from "./json-patch.ts";
-import type { DocumentValidator, ViewDefinition } from "./store.ts";
+import { isRecord } from "../core/json-patch.ts";
+import type { DocumentValidator, ViewDefinition } from "../core/store.ts";
 
 export const APP_VALIDATORS: Record<string, DocumentValidator> = {
   welcome(data) {

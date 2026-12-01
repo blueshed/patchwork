@@ -4,10 +4,10 @@ import "@awesome.me/webawesome/dist/components/card/card.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
 import "@awesome.me/webawesome/dist/components/input/input.js";
 import type WaInput from "@awesome.me/webawesome/dist/components/input/input.js";
-import type { JsonPatchOperation } from "../../json-patch.ts";
+import type { JsonPatchOperation } from "../../core/json-patch.ts";
 import "./checklist-item.ts";
 import type { ChecklistItem } from "./checklist-item.ts";
-import type { AppToastDetail, DocPatchEventDetail } from "../dom-sync.ts";
+import type { AppToastDetail, DocPatchEventDetail } from "../../core/client/dom-sync.ts";
 
 export class ChecklistCard extends HTMLElement {
   static observedAttributes = ["title", "icon"];

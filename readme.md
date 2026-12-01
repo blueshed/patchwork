@@ -34,33 +34,35 @@ Then sign in as BDFL at `http://localhost:3000/auth/your-secret-root-token`.
 ## Architecture
 
 ```text
-data/*.json (atomic writes + validators) + src/views.ts (derived & paged views) + src/sqlite-collection.ts (bun:sqlite)
+data/*.json (atomic writes + validators) + src/app/views.ts + src/core/sqlite-collection.ts
         │
         ▼
-  JsonDocumentStore (src/store.ts) + Trust Policy (src/auth.ts) + Audit Log (data/activity.jsonl)
-   ├── RFC 6902 applyPatch & diffJson (src/json-patch.ts)
-   ├── Unified SSR via applyPatchToElement (src/server.ts) ──► Recursive Light DOM HTML + data-rev (/ & /p/:page)
-   ├── Single /ws socket per page                          ──► subscribe / unsubscribe / patch / ping-pong
-   └── MCP server (/mcp + stdio)                           ──► tools & doc:// resources
+  Core Runtime (src/core/)
+   ├── JsonDocumentStore (store.ts) + RFC 6902 (json-patch.ts) + Audit Log (activity.ts)
+   ├── Trust Policy & Presence (auth.ts)
+   ├── Unified Light DOM SSR (ssr.ts)       ──► Recursive HTML + data-rev (/ & /p/:page)
+   ├── Multiplexed WebSocket Hub (ws-hub.ts)──► subscribe / unsubscribe / patch / ping-pong
+   ├── App Server (server.ts)               ──► HTTP, /auth/*, /mcp, /ws
+   └── MCP Server (mcp.ts)                  ──► /mcp + stdio bridge
         │
         ▼
-  Browser Light DOM ([data-doc])  ◄── MutationObserver (dom-sync.ts)
-        │                              + applyPatchToElement (dom-patch.ts)
+  Browser Light DOM ([data-doc])  ◄── MutationObserver (src/core/client/dom-sync.ts)
+        │                              + applyPatchToElement (src/core/client/dom-patch.ts)
         ▼
-  Shadow DOM Web Components (src/client/components/*)
+  Shadow DOM Web Components (src/app/components/* + src/core/client/members-card.ts)
    └── observe attributes & slots, emit bubbling `doc-patch` events (with RFC 6902 `test` guards)
 ```
 
 ### Key Ideas
 
-- **Light DOM = State, Shadow DOM = View:** No client-side JS state copy and no `<script id="app-state">` hydration blob. Server SSR and live WebSocket patches share the exact same `applyPatchToElement` renderer (`src/client/dom-patch.ts`), writing directly to HTML attributes and slotted Light DOM children. DevTools Elements *is* the live state inspector.
+- **Light DOM = State, Shadow DOM = View:** No client-side JS state copy and no `<script id="app-state">` hydration blob. Server SSR and live WebSocket patches share the exact same `applyPatchToElement` renderer (`src/core/client/dom-patch.ts`), writing directly to HTML attributes and slotted Light DOM children. DevTools Elements *is* the live state inspector.
 - **Zero-JSON SSR Handshake (`data-rev`):** Every hydrated `[data-doc]` carries its monotonic server revision (`data-rev`). When `/ws` connects and sends `{ type: "subscribe", doc, rev }`, matching revisions subscribe silently and only receive live deltas — no redundant initial JSON snapshots.
 - **One Wire Protocol (RFC 6902 JSON Patch):** Browser interactions, server broadcasts, derived view diffs, and MCP tool calls all use RFC 6902 JSON Patch (`add`, `remove`, `replace`, `move`, `copy`, `test`). Array mutations (`<checklist-card>`) prepend a `{ op: "test", path: "/items/<idx>/id", value }` guard, and `dom-sync.ts` automatically resyncs on conflict.
 - **One WebSocket per Page (`/ws`):** `observeDomDocuments()` opens a single `/ws` connection per tab with 25s `ping`/`pong` keepalive and multiplexes all `[data-doc]` elements over it. A `MutationObserver` automatically subscribes/unsubscribes as `[data-doc]` elements enter, leave, or change.
 - **Live `doc://` Links & Multi-Page SSR (`/p/:page`):** Array items with `ref: "doc://<name>"` (optionally with query parameters, `tag`, and `data-*` attributes) render as nested `[data-doc]` elements — hydrated recursively on SSR with cycle protection. `GET /` renders `workspace`, and `GET /p/:page` renders any workspace-like page document sharing the same `/ws` protocol.
 - **Single-Field Bindings (`data-field`):** Standard HTML elements like `<title data-doc="welcome" data-field="greeting">` bind their text content directly to a document field on both SSR and live patches.
-- **Derived & Parameterized Views + `bun:sqlite`:** Read-only computed views registered via `store.defineView()` (`src/views.ts`) recompute topologically and push minimal `diffJson()` deltas. Parameterized views (such as `checklist-page?page=1&limit=20&q=test&done=false`) stream live filtered pages over `/ws` and `/mcp`. For larger datasets, `SqliteCollection` (`src/sqlite-collection.ts`) wraps Bun's built-in `bun:sqlite` in WAL mode with paged queries.
-- **Crash-Safe Storage, Validators & Activity Log:** Document writes use atomic temp-file + `rename` (`src/store.ts`) and support per-document schema validators (`APP_VALIDATORS` in `src/views.ts`). Every accepted `/ws`, `/mcp`, and `/auth/action` mutation appends a secret-free JSONL entry to `data/activity.jsonl` and refreshes the live read-only `activity` derived view.
+- **Derived & Parameterized Views + `bun:sqlite`:** Read-only computed views registered via `store.defineView()` (`src/app/views.ts`) recompute topologically and push minimal `diffJson()` deltas. Parameterized views (such as `checklist-page?page=1&limit=20&q=test&done=false`) stream live filtered pages over `/ws` and `/mcp`. For larger datasets, `SqliteCollection` (`src/core/sqlite-collection.ts`) wraps Bun's built-in `bun:sqlite` in WAL mode with paged queries.
+- **Crash-Safe Storage, Validators & Activity Log:** Document writes use atomic temp-file + `rename` (`src/core/store.ts`) and support per-document schema validators (`APP_VALIDATORS` in `src/app/views.ts`). Every accepted `/ws`, `/mcp`, and `/auth/action` mutation appends a secret-free JSONL entry to `data/activity.jsonl` and refreshes the live read-only `activity` derived view.
 
 ## Auth & Trust Model (Opt-In)
 
@@ -71,7 +73,7 @@ Auth is controlled by a single environment variable: `ROOT_TOKEN`.
   - **Passwordless links (`/auth/<token>`):** Sets a year-long `HttpOnly; SameSite=Lax` cookie and redirects to `/`. Unauthenticated visitors see a short invite-only note; removed members see their one-time farewell note.
   - **Members modal (`<members-card>`) & live transient presence:** Compact top-right trigger (with live green presence dot and `online/total` count) opening a `<wa-dialog light-dismiss>` modal synced over Light DOM. Active `/ws` sessions are projected transiently onto `members` (`onlineCount`, per-member/agent `online` and `sessions`) via minimal RFC 6902 diffs without ever persisting presence to `data/members.json`. Also supports inviting members by name, copying/replacing secret links, managing up to 10 revocable labelled agent links per member (e.g. for `AUTH_TOKEN` in MCP), toggling read-only with a reason (BDFL-only undo), removing members with a reason (inviter or BDFL, promoting invitees), and signing out (`POST /auth/logout`, clears cookie without revoking the link).
   - **Secret handling:** `ROOT_TOKEN` is never written to disk. Member and agent 128-bit tokens are stored in `data/members.json` (gitignored) only as SHA-256 hashes plus AES-256-GCM-sealed copies encrypted with an HKDF key derived from `ROOT_TOKEN`, projected strictly per viewer.
-  - **Single trust function (`src/auth.ts`):** `authorizeRead` and `authorizeWrite` gate every HTTP, `/ws`, `/mcp`, and `/auth/action` operation, with optional per-document read/write policies via `ServerOptions.docPolicies` (`"all" | "bdfl" | string[]`).
+  - **Single trust function (`src/core/auth.ts`):** `authorizeRead` and `authorizeWrite` gate every HTTP, `/ws`, `/mcp`, and `/auth/action` operation, with optional per-document read/write policies via `AppServerOptions.docPolicies` (`"all" | "bdfl" | string[]`).
   - **Transport hardening:** Same-origin `Origin` header validation on `/auth/action`, `/auth/logout`, and `/ws` upgrades; per-IP rate limiting on failed `/auth/:token` lookups (`429`); and WebSocket `ping`/`pong` keepalive.
 
 ## WebSocket Protocol (`/ws`)
@@ -124,10 +126,12 @@ curl -s -X POST http://localhost:3000/mcp \
   }'
 ```
 
-## Extending the App
+## Extending or Building a New Domain App
 
-1. **Add data or a derived view:** Create `data/<name>.json` (or via MCP `create_document`), register optional validation in `APP_VALIDATORS`, or add a derived/parameterized view in `src/views.ts`.
-2. **Add a pure Web Component:** Create `src/client/components/<tag-name>.ts` observing attributes/slots and emitting bubbling `doc-patch` events, then import it in `src/client/app.ts`.
+`src/core/` is a completely domain-agnostic runtime (zero imports from `src/app/`). To extend this app — or swap in a brand-new domain — only touch `data/`, `src/app/`, and the thin 30-line `src/server.ts` entrypoint:
+
+1. **Add data or a derived view:** Create `data/<name>.json` (or via MCP `create_document`), register optional validation in `APP_VALIDATORS`, or add a derived/parameterized view in `src/app/views.ts`.
+2. **Add a pure Web Component:** Create `src/app/components/<tag-name>.ts` observing attributes/slots and emitting bubbling `doc-patch` events, then import it in `src/app/client.ts`.
 3. **Link it:** Add `{ "tag": "<tag-name>", "ref": "doc://<name>" }` to `data/workspace.json` (or another page document served at `/p/<page>`).
 
 ## Project Layout
@@ -140,25 +144,31 @@ data/
   members.json                # (runtime, gitignored) Member & agent links when ROOT_TOKEN is set
   activity.jsonl              # (runtime, gitignored) Append-only audit log backing `activity` view
 src/
-  auth.ts                     # Link auth, AES-GCM sealed tokens, authorizeRead / authorizeWrite & docPolicies
-  json-patch.ts               # RFC 6902 applyPatch, diffJson, JSON Pointer & doc-name helpers
-  store.ts                    # Atomic file-backed document store, validators & reactive derived view graph
-  views.ts                    # App validators + derived views (summary, checklist-page)
-  sqlite-collection.ts        # Optional bun:sqlite WAL-backed paged collection helper
-  mcp.ts                      # Generic MCP server (/mcp) + stdio bridge (AUTH_TOKEN aware)
-  server.ts                   # Bun HTTP server, unified Light DOM SSR (/ & /p/:page), /ws, /auth/*
+  server.ts                   # Thin app entrypoint calling createAppServer(...)
   server.test.ts              # Unit & integration tests
-  client/
+  core/                       # Reusable, domain-agnostic live web runtime
+    json-patch.ts             # RFC 6902 applyPatch, diffJson, JSON Pointer & doc-name helpers
+    store.ts                  # Atomic file-backed document store, validators & reactive derived view graph
+    sqlite-collection.ts      # Optional bun:sqlite WAL-backed paged collection helper
+    auth.ts                   # Link auth, AES-GCM sealed tokens, authorizeRead/Write, docPolicies & presence projection
+    activity.ts               # Append-only JSONL audit log + live read-only `activity` derived view
+    ssr.ts                    # Unified Light DOM SSR (HtmlNode + HTMLRewriter) & note pages
+    ws-hub.ts                 # Multiplexed /ws hub, presence tracking, members & query-view diffs, revocation
+    mcp.ts                    # Generic MCP server (/mcp) + stdio bridge (AUTH_TOKEN aware)
+    server.ts                 # Reusable createAppServer() wiring HTTP, /auth/*, /p/:page, /mcp, /ws
+    client/
+      dom-patch.ts            # Unified RFC 6902 JSON Patch -> Light DOM applier (browser & SSR)
+      dom-sync.ts             # Single-WebSocket client, keepalive, auto-resync & MutationObserver sync
+      icons.ts                # Offline Lucide icon library registration for Web Awesome
+      members-card.ts         # <members-card> built-in <wa-dialog> member, presence, agent & Sign out modal
+  app/                        # Domain-specific app shell, views & components
     index.html                # Minimal HTML shell (<title data-field>, <main data-doc>)
     styles.css                # Web Awesome base theme & page layout
-    app.ts                    # Client entrypoint (icons, observeDomDocuments, toast listener)
-    dom-patch.ts              # Unified RFC 6902 JSON Patch -> Light DOM applier (browser & SSR)
-    dom-sync.ts               # Single-WebSocket client, keepalive, auto-resync & MutationObserver sync
-    icons.ts                  # Offline Lucide icon library registration for Web Awesome
+    client.ts                 # Client entrypoint (icons, observeDomDocuments, component registration)
+    views.ts                  # App validators + derived views (summary, checklist-page)
     components/
       checklist-card.ts       # <checklist-card> slotted checklist container (with test guards)
       checklist-item.ts       # <checklist-item> row component
       hello-greeting.ts       # <hello-greeting> hero & toast trigger
-      members-card.ts         # <members-card> <wa-dialog> member, agent link & Sign out modal
       summary-bar.ts          # <summary-bar> live derived-view badge strip
 ```

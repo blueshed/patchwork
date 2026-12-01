@@ -1,4 +1,4 @@
-import pkg from "../package.json";
+import pkg from "../../package.json";
 import { isJsonPatch, type JsonPatchOperation } from "./json-patch.ts";
 import type { JsonDocumentStore } from "./store.ts";
 

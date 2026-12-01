@@ -12,24 +12,24 @@ import {
   setJsonAttribute,
   toKebabCase,
   type DomElementLike,
-} from "./client/dom-patch.ts";
+} from "./core/client/dom-patch.ts";
 import {
   createDomSyncClient,
   type DocPatchedEventDetail,
   type DocPatchEventDetail,
-} from "./client/dom-sync.ts";
+} from "./core/client/dom-sync.ts";
 import {
   iconNodeToSvg,
   registerLucideIcons,
   resolveLucideIcon,
-} from "./client/icons.ts";
+} from "./core/client/icons.ts";
 import {
   applyPatch,
   diffJson,
   isJsonPatch,
   type JsonPatchOperation,
-} from "./json-patch.ts";
-import { runStdioBridge } from "./mcp.ts";
+} from "./core/json-patch.ts";
+import { runStdioBridge } from "./core/mcp.ts";
 import {
   authorizeWrite,
   deriveSealKey,
@@ -37,10 +37,10 @@ import {
   hashToken,
   sealToken,
   unsealToken,
-} from "./auth.ts";
+} from "./core/auth.ts";
 import { createServer } from "./server.ts";
-import { SqliteCollection } from "./sqlite-collection.ts";
-import { JsonDocumentStore } from "./store.ts";
+import { SqliteCollection } from "./core/sqlite-collection.ts";
+import { JsonDocumentStore } from "./core/store.ts";
 
 class FakeElement extends EventTarget implements DomElementLike {
   readonly tagName: string;
