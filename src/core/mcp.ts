@@ -32,7 +32,7 @@ export interface StdioBridgeOptions {
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
-  name: "hello-mcp",
+  name: "patchwork-mcp",
   version: pkg.version,
 };
 
@@ -306,7 +306,7 @@ export async function runStdioBridge(
 ): Promise<void> {
   const endpoint =
     options.endpoint ??
-    `${(process.env.HELLO_SERVER_URL ?? "http://localhost:3000").replace(/\/$/, "")}/mcp`;
+    `${(process.env.PATCHWORK_SERVER_URL ?? process.env.HELLO_SERVER_URL ?? "http://localhost:3000").replace(/\/$/, "")}/mcp`;
   const token = options.token ?? process.env.AUTH_TOKEN ?? process.env.ROOT_TOKEN;
   const reader = (options.input ?? Bun.stdin.stream()).getReader();
   const write = options.write ?? ((chunk: string) => process.stdout.write(chunk));

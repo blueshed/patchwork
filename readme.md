@@ -1,4 +1,4 @@
-# hello
+# patchwork
 
 A minimal, framework-free live web app built with **Bun**, **native Web Components**, **Web Awesome**, and **Lucide icons**.
 
@@ -27,7 +27,7 @@ Then sign in as BDFL at `http://localhost:3000/auth/your-secret-root-token`.
 | --- | --- |
 | `bun run dev` | Start development server with Bun HMR (`bun --hot src/server.ts`) |
 | `bun run start` | Start production server (`NODE_ENV=production`) |
-| `bun run mcp` | Run the stdio MCP bridge against the live server (`HELLO_SERVER_URL`, default `http://localhost:3000`, optional `AUTH_TOKEN`) |
+| `bun run mcp` | Run the stdio MCP bridge against the live server (`PATCHWORK_SERVER_URL`, default `http://localhost:3000`, optional `AUTH_TOKEN`) |
 | `bun run typecheck` | Typecheck the entire project with Bun's built-in checker (`bun check`) |
 | `bun run test` | Run the test suite (`bun test` or `bun test --coverage`) |
 
@@ -126,6 +126,34 @@ curl -s -X POST http://localhost:3000/mcp \
   }'
 ```
 
+## Docker Deployment
+
+Run production mode in Docker with a persistent data volume (`/var/lib/patchwork` is automatically seeded with missing starter `data/*.json` files on first boot without overwriting existing data or copying `members.json`):
+
+```bash
+# Open mode
+docker compose up -d --build
+
+# Or with passwordless link auth enabled
+ROOT_TOKEN=your-secret-root-token docker compose up -d --build
+```
+
+- Healthcheck endpoint: `GET /health` (unauthenticated JSON `{ ok, auth, uptime }`)
+- Environment variables: `PORT` (default `3000`), `HOSTNAME` (`0.0.0.0` in Docker), `DATA_DIR` (`/var/lib/patchwork` in Docker), `ROOT_TOKEN` (optional)
+
+## Scaffolding a New App with `bun create`
+
+This repo works directly as a `bun create` template (automatically stripping local secrets/runtime files, renaming `package.json`, and running `bun install`):
+
+```bash
+# From GitHub
+bun create blueshed/patchwork my-new-app
+
+# Or locally via BUN_CREATE_DIR (symlink this repo into ~/.bun-create/patchwork)
+mkdir -p ~/.bun-create && ln -s "$(pwd)" ~/.bun-create/patchwork
+bun create patchwork my-new-app
+```
+
 ## Extending or Building a New Domain App
 
 `src/core/` is a completely domain-agnostic runtime (zero imports from `src/app/`). To extend this app — or swap in a brand-new domain — only touch `data/`, `src/app/`, and the thin 30-line `src/server.ts` entrypoint:
@@ -143,6 +171,9 @@ data/
   workspace.json              # Root layout document linking doc:// cards
   members.json                # (runtime, gitignored) Member & agent links when ROOT_TOKEN is set
   activity.jsonl              # (runtime, gitignored) Append-only audit log backing `activity` view
+Dockerfile                    # Multi-stage oven/bun:1-alpine image (non-root, /health, /var/lib/patchwork volume)
+compose.yaml                  # Docker Compose setup with persistent volume & optional ROOT_TOKEN
+.env.example                  # Documented environment variable template
 src/
   server.ts                   # Thin app entrypoint calling createAppServer(...)
   server.test.ts              # Unit & integration tests
@@ -172,3 +203,7 @@ src/
       hello-greeting.ts       # <hello-greeting> hero & toast trigger
       summary-bar.ts          # <summary-bar> live derived-view badge strip
 ```
+
+## License
+
+[MIT](LICENSE)

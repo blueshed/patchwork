@@ -1,6 +1,9 @@
 {
-  "name": "hello",
-  "version": "0.10.0",
+  "name": "patchwork",
+  "version": "0.11.0",
+  "description": "Framework-free live multiplayer web runtime built with Bun, Light DOM state, RFC 6902 JSON Patch, link auth, and MCP.",
+  "license": "MIT",
+  "repository": "github:blueshed/patchwork",
   "private": true,
   "scripts": {
     "dev": "bun --hot src/server.ts",
@@ -8,6 +11,11 @@
     "mcp": "bun src/core/mcp.ts",
     "typecheck": "bun check",
     "test": "bun test"
+  },
+  "bun-create": {
+    "preinstall": "bun -e 'import { readdirSync, rmSync } from \"node:fs\"; for (const f of readdirSync(\".\")) if (f === \".env\" || (f.startsWith(\".env.\") && f !== \".env.example\")) rmSync(f, { force: true }); for (const p of [\"data/members.json\", \"data/activity.jsonl\"]) rmSync(p, { force: true });'",
+    "postinstall": "bun -e 'import { basename } from \"node:path\"; const pkg = await Bun.file(\"package.json\").json(); pkg.name = basename(process.cwd()); pkg.version = \"0.1.0\"; delete pkg[\"bun-create\"]; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
+    "start": "bun run dev"
   },
   "dependencies": {
     "@awesome.me/webawesome": "^3.15.0",

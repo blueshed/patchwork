@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.0] - 2026-12-01
+
+### Added
+- **Renamed project to `patchwork` & added MIT `LICENSE`:** Updated `package.json`, MCP server name (`patchwork-mcp`), Docker volume path (`/var/lib/patchwork`), and `readme.md` for `bun create blueshed/patchwork`.
+- **Docker deployment & volume seeding (`Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.example`, `src/core/server.ts`):** Added unauthenticated `GET /health` liveness probe, `PORT` / `HOSTNAME` / `DATA_DIR` env support, automatic first-boot seeding of missing `*.json` starter docs into mounted volumes (`seedDir`, never overwriting existing files or copying `members.json`), and a multi-stage non-root `oven/bun:1-alpine` container with persistent volume.
+- **`bun create` template support (`package.json`):** Added `bun-create` `preinstall` / `postinstall` / `start` hooks so `bun create` strips any local `.env*` or runtime `members.json`/`activity.jsonl`, sets the new project's `name` and `version`, installs deps, and runs cleanly out of the box.
+
 ## [0.10.0] - 2026-12-01
 
 ### Changed

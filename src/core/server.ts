@@ -1,5 +1,6 @@
 import type { HTMLBundle } from "bun";
-import { resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { ACTIVITY_DOC, createActivityLog } from "./activity.ts";
 import {
   applyGroupAction,
@@ -37,8 +38,11 @@ export type { ActivityEntry } from "./activity.ts";
 export interface AppServerOptions {
   html: HTMLBundle;
   port?: number;
+  hostname?: string;
   development?: boolean;
   dataDir?: string;
+  /** Optional seed directory copied into dataDir for missing *.json docs (excluding members.json). */
+  seedDir?: string | null;
   views?: ViewDefinition[];
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
@@ -97,10 +101,34 @@ function summarizeGroupAction(action: GroupAction): string {
   }
 }
 
+function seedMissingDocuments(seedDir: string, targetDir: string): void {
+  if (!existsSync(seedDir)) return;
+  mkdirSync(targetDir, { recursive: true });
+  for (const entry of readdirSync(seedDir)) {
+    if (!entry.endsWith(".json") || entry === `${MEMBERS_DOC}.json`) continue;
+    const dest = join(targetDir, entry);
+    if (!existsSync(dest)) {
+      copyFileSync(join(seedDir, entry), dest);
+    }
+  }
+}
+
 export function createAppServer(options: AppServerOptions) {
   const development =
     options.development ?? process.env.NODE_ENV !== "production";
-  const dataDir = options.dataDir ?? DEFAULT_DATA_DIR;
+  const explicitDataDir = options.dataDir !== undefined;
+  const dataDir =
+    options.dataDir ??
+    (process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : DEFAULT_DATA_DIR);
+  const seedDir =
+    options.seedDir !== undefined
+      ? options.seedDir
+      : !explicitDataDir && dataDir !== DEFAULT_DATA_DIR
+        ? DEFAULT_DATA_DIR
+        : null;
+  if (seedDir && resolve(seedDir) !== resolve(dataDir)) {
+    seedMissingDocuments(seedDir, dataDir);
+  }
   const rootToken = resolveRootToken(options);
   const sealKey = rootToken ? deriveSealKey(rootToken) : null;
   const docPolicies = options.docPolicies;
@@ -265,11 +293,31 @@ export function createAppServer(options: AppServerOptions) {
     );
   }
 
+  const port =
+    options.port !== undefined
+      ? options.port
+      : process.env.PORT
+        ? Number(process.env.PORT)
+        : undefined;
+  const hostname = options.hostname ?? process.env.HOSTNAME;
+
   const server = Bun.serve({
-    port: options.port,
+    port,
+    ...(hostname ? { hostname } : {}),
     development,
     routes: {
       "/_shell": options.html,
+      "/health": {
+        GET: () =>
+          Response.json(
+            {
+              ok: true,
+              auth: Boolean(rootToken),
+              uptime: Math.floor(process.uptime()),
+            },
+            { headers: { "cache-control": "no-store" } },
+          ),
+      },
       "/auth/logout": {
         POST: (req) => {
           if (!isSameOrigin(req)) {

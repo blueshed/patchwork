@@ -1,0 +1,16 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      DATA_DIR: /var/lib/patchwork
+      # Set ROOT_TOKEN to enable passwordless link auth; leave empty for open mode.
+      ROOT_TOKEN: "${ROOT_TOKEN:-}"
+    volumes:
+      - patchwork_data:/var/lib/patchwork
+    restart: unless-stopped
+
+volumes:
+  patchwork_data:

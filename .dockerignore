@@ -1,0 +1,15 @@
+.git
+.gitignore
+node_modules
+.env
+.env.*
+!.env.example
+.DS_Store
+coverage
+tmp
+data/members.json
+data/activity.jsonl
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+src/server.test.ts

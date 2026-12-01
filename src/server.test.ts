@@ -1091,7 +1091,7 @@ describe("server", async () => {
     expect(init.status).toBe(200);
     expect(
       (init.json?.result as { serverInfo?: { name: string } })?.serverInfo?.name,
-    ).toBe("hello-mcp");
+    ).toBe("patchwork-mcp");
 
     expect(
       (
@@ -2548,6 +2548,68 @@ describe("production hardening, audit log, paging, routing & policies", async ()
       expect(String((await errWait).error)).toContain("Read access denied");
     } finally {
       aliceWs.close();
+    }
+  });
+
+  test("serves unauthenticated GET /health and seeds missing docs into an empty volume without overwriting or copying members.json", async () => {
+    const healthRes = await fetch(new URL("/health", server.url));
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as {
+      ok: boolean;
+      auth: boolean;
+      uptime: number;
+    };
+    expect(health.ok).toBe(true);
+    expect(health.auth).toBe(true);
+    expect(typeof health.uptime).toBe("number");
+
+    const seedDir = await mkdtemp(join(tmpdir(), "hello-seed-"));
+    const volumeDir = await mkdtemp(join(tmpdir(), "hello-vol-"));
+    try {
+      await Bun.write(
+        join(seedDir, "welcome.json"),
+        JSON.stringify({ greeting: "From Seed", status: "Seeded", icon: "home", buttonLabel: "Hi", toastCount: 0 }),
+      );
+      await Bun.write(
+        join(seedDir, "workspace.json"),
+        JSON.stringify({ cards: [{ tag: "hello-greeting", ref: "doc://welcome" }] }),
+      );
+      await Bun.write(
+        join(seedDir, "members.json"),
+        JSON.stringify({ members: [{ id: "leaked", name: "Leaked", invitedBy: null }], agents: [], revokedNotes: {} }),
+      );
+      // Pre-existing file in volume should NOT be overwritten
+      await Bun.write(
+        join(volumeDir, "welcome.json"),
+        JSON.stringify({ greeting: "Existing Volume", status: "Kept", icon: "home", buttonLabel: "Hi", toastCount: 5 }),
+      );
+
+      const seededServer = createServer({
+        port: 0,
+        development: false,
+        dataDir: volumeDir,
+        seedDir,
+        rootToken: null,
+      });
+      try {
+        const res = await fetch(new URL("/health", seededServer.url));
+        const body = (await res.json()) as { ok: boolean; auth: boolean };
+        expect(body.ok).toBe(true);
+        expect(body.auth).toBe(false);
+
+        const keptWelcome = JSON.parse(
+          await Bun.file(join(volumeDir, "welcome.json")).text(),
+        ) as { greeting: string };
+        expect(keptWelcome.greeting).toBe("Existing Volume");
+
+        expect(await Bun.file(join(volumeDir, "workspace.json")).exists()).toBe(true);
+        expect(await Bun.file(join(volumeDir, "members.json")).exists()).toBe(false);
+      } finally {
+        await seededServer.stop(true);
+      }
+    } finally {
+      await rm(seedDir, { recursive: true, force: true });
+      await rm(volumeDir, { recursive: true, force: true });
     }
   });
 });
