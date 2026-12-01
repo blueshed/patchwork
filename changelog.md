@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.3] - 2026-12-01
+
+### Changed
+- Made link-based auth opt-in via `ROOT_TOKEN` in `src/server.ts`: when `ROOT_TOKEN` is unset, the app runs completely open (`/`, `/ws`, `/mcp`), hides the `<members-card>` modal button (`src/client/components/members-card.ts`), and still prevents `data/members.json` from ever being exposed or overwritten.
+
 ## [0.8.2] - 2026-12-01
 
 ### Added

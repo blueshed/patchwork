@@ -178,6 +178,7 @@ export class MembersCard extends HTMLElement {
     this.triggerBtnEl.setAttribute("size", "small");
     this.triggerBtnEl.setAttribute("appearance", "outlined");
     this.triggerBtnEl.setAttribute("pill", "");
+    this.triggerBtnEl.hidden = true;
 
     const triggerIcon = document.createElement("wa-icon");
     triggerIcon.setAttribute("slot", "start");
@@ -468,6 +469,10 @@ export class MembersCard extends HTMLElement {
   }
 
   private render(): void {
+    const viewerId = this.getAttribute("viewer-id");
+    this.triggerBtnEl.hidden = !viewerId;
+    if (!viewerId) return;
+
     const viewerName = this.getAttribute("viewer-name") ?? "";
     const viewerIsBdfl = this.hasAttribute("viewer-is-bdfl");
     const viewerIsAgent = this.hasAttribute("viewer-is-agent");

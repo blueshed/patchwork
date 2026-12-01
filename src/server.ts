@@ -7,7 +7,6 @@ import {
   createInitialMembersDoc,
   deriveSealKey,
   extractRequestToken,
-  generateToken,
   hashesEqual,
   hashToken,
   MEMBERS_DOC,
@@ -32,11 +31,12 @@ export interface ServerOptions {
   development?: boolean;
   dataDir?: string;
   views?: ViewDefinition[];
-  rootToken?: string;
+  /** Non-empty string enables link auth; null/empty/unset runs open. */
+  rootToken?: string | null;
 }
 
 interface WsData {
-  actor: Actor;
+  actor: Actor | null;
   subscribedMembers: boolean;
   lastMembersView?: Record<string, unknown>;
 }
@@ -45,21 +45,12 @@ const DEFAULT_DATA_DIR = resolve(import.meta.dir, "../data");
 const UNAUTHENTICATED_NOTE =
   "This space is private. Open your personal sign-in link to enter.";
 
-const devGlobal = globalThis as { __helloDevRootToken?: string };
-
-function resolveRootToken(
-  options: ServerOptions,
-  development: boolean,
-): string {
-  const configured = options.rootToken ?? process.env.ROOT_TOKEN;
-  if (configured && configured.trim()) return configured.trim();
-  if (!development) {
-    throw new Error("ROOT_TOKEN is required in production");
-  }
-  if (!devGlobal.__helloDevRootToken) {
-    devGlobal.__helloDevRootToken = generateToken();
-  }
-  return devGlobal.__helloDevRootToken;
+function resolveRootToken(options: ServerOptions): string | null {
+  const raw =
+    options.rootToken !== undefined
+      ? options.rootToken
+      : (process.env.ROOT_TOKEN ?? null);
+  return raw && raw.trim() ? raw.trim() : null;
 }
 
 function topicFor(doc: string): string {
@@ -285,8 +276,8 @@ function sendError(
 export function createServer(options: ServerOptions = {}) {
   const development =
     options.development ?? process.env.NODE_ENV !== "production";
-  const rootToken = resolveRootToken(options, development);
-  const sealKey = deriveSealKey(rootToken);
+  const rootToken = resolveRootToken(options);
+  const sealKey = rootToken ? deriveSealKey(rootToken) : null;
   const store = new JsonDocumentStore(
     options.dataDir ?? DEFAULT_DATA_DIR,
     options.views ?? APP_VIEWS,
@@ -317,6 +308,7 @@ export function createServer(options: ServerOptions = {}) {
   }
 
   async function authenticateRequest(req: Request): Promise<Actor | null> {
+    if (!rootToken) return null;
     const token = extractRequestToken(req);
     if (!token) return null;
     const membersDoc = await getMembersDoc();
@@ -329,12 +321,14 @@ export function createServer(options: ServerOptions = {}) {
     reason: string;
   }): void {
     for (const ws of [...activeSockets]) {
+      const actor = ws.data.actor;
+      if (!actor) continue;
       const matchMember =
         revocation.memberId !== undefined &&
-        ws.data.actor.memberId === revocation.memberId;
+        actor.memberId === revocation.memberId;
       const matchToken =
         revocation.tokenHash !== undefined &&
-        ws.data.actor.tokenHash === revocation.tokenHash;
+        actor.tokenHash === revocation.tokenHash;
       if (!matchMember && !matchToken) continue;
 
       ws.send(JSON.stringify({ type: "revoked", reason: revocation.reason }));
@@ -362,6 +356,13 @@ export function createServer(options: ServerOptions = {}) {
       },
       "/auth/action": {
         POST: async (req) => {
+          if (!rootToken || !sealKey) {
+            return Response.json(
+              { error: "Auth is disabled (ROOT_TOKEN is not set)" },
+              { status: 404 },
+            );
+          }
+
           const actor = await authenticateRequest(req);
           if (!actor) {
             return Response.json(
@@ -422,6 +423,13 @@ export function createServer(options: ServerOptions = {}) {
       },
       "/auth/:token": {
         GET: async (req) => {
+          if (!rootToken) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: "/", "cache-control": "no-store" },
+            });
+          }
+
           let token: string;
           try {
             token = decodeURIComponent(req.params.token);
@@ -467,21 +475,26 @@ export function createServer(options: ServerOptions = {}) {
       },
       "/": async (req, srv) => {
         const actor = await authenticateRequest(req);
-        if (!actor) {
+        if (rootToken && !actor) {
           return renderNotePage(UNAUTHENTICATED_NOTE, 401);
         }
 
-        const [shellRes, docs, membersDoc] = await Promise.all([
+        const [shellRes, docs] = await Promise.all([
           fetch(new URL("/_shell", srv.url)),
           store.getAll(),
-          getMembersDoc(),
         ]);
-        docs[MEMBERS_DOC] = projectMembersForActor(
-          membersDoc,
-          actor,
-          rootToken,
-          sealKey,
-        );
+
+        if (rootToken && sealKey && actor) {
+          docs[MEMBERS_DOC] = projectMembersForActor(
+            await getMembersDoc(),
+            actor,
+            rootToken,
+            sealKey,
+          );
+        } else {
+          delete docs[MEMBERS_DOC];
+        }
+
         return renderDocumentsHtml(shellRes, docs, (name) =>
           store.getRevision(name),
         );
@@ -489,7 +502,7 @@ export function createServer(options: ServerOptions = {}) {
       "/mcp": {
         POST: async (req) => {
           const actor = await authenticateRequest(req);
-          if (!actor) {
+          if (rootToken && !actor) {
             return Response.json(
               {
                 jsonrpc: "2.0",
@@ -518,6 +531,9 @@ export function createServer(options: ServerOptions = {}) {
             store,
             readDocument: async (doc) => {
               if (doc === MEMBERS_DOC) {
+                if (!rootToken || !sealKey || !actor) {
+                  return { authEnabled: false };
+                }
                 return projectMembersForActor(
                   await getMembersDoc(),
                   actor,
@@ -528,18 +544,26 @@ export function createServer(options: ServerOptions = {}) {
               return store.get(doc);
             },
             createDocument: async (doc, data) => {
-              authorizeWrite(actor, await getMembersDoc(), {
-                kind: "doc-create",
-                doc,
-              });
+              if (rootToken) {
+                authorizeWrite(actor, await getMembersDoc(), {
+                  kind: "doc-create",
+                  doc,
+                });
+              } else if (doc === MEMBERS_DOC) {
+                throw new Error("Set ROOT_TOKEN to enable member management");
+              }
               return store.create(doc, data);
             },
             patchDocument: async (doc, patch) => {
-              authorizeWrite(actor, await getMembersDoc(), {
-                kind: "doc-patch",
-                doc,
-                patch,
-              });
+              if (rootToken) {
+                authorizeWrite(actor, await getMembersDoc(), {
+                  kind: "doc-patch",
+                  doc,
+                  patch,
+                });
+              } else if (doc === MEMBERS_DOC) {
+                throw new Error("Set ROOT_TOKEN to enable member management");
+              }
               return store.patch(doc, patch);
             },
           });
@@ -553,7 +577,7 @@ export function createServer(options: ServerOptions = {}) {
       },
       "/ws": async (req, srv) => {
         const actor = await authenticateRequest(req);
-        if (!actor) {
+        if (rootToken && !actor) {
           return new Response("Authentication required", { status: 401 });
         }
         if (srv.upgrade(req, { data: { actor, subscribedMembers: false } })) {
@@ -601,6 +625,9 @@ export function createServer(options: ServerOptions = {}) {
           case "subscribe": {
             try {
               if (doc === MEMBERS_DOC) {
+                if (!rootToken || !sealKey || !ws.data.actor) {
+                  return;
+                }
                 const membersDoc = await getMembersDoc();
                 const currentRev = store.getRevision(MEMBERS_DOC);
                 const projected = projectMembersForActor(
@@ -670,11 +697,15 @@ export function createServer(options: ServerOptions = {}) {
               return;
             }
             try {
-              authorizeWrite(ws.data.actor, await getMembersDoc(), {
-                kind: "doc-patch",
-                doc,
-                patch: parsed.patch,
-              });
+              if (rootToken) {
+                authorizeWrite(ws.data.actor, await getMembersDoc(), {
+                  kind: "doc-patch",
+                  doc,
+                  patch: parsed.patch,
+                });
+              } else if (doc === MEMBERS_DOC) {
+                throw new Error("Set ROOT_TOKEN to enable member management");
+              }
               await store.patch(doc, parsed.patch);
             } catch (error) {
               sendError(
@@ -698,22 +729,23 @@ export function createServer(options: ServerOptions = {}) {
 
   store.subscribe((doc, patch, value, rev) => {
     if (doc === MEMBERS_DOC) {
+      if (!rootToken || !sealKey) return;
       const membersDoc = value as MembersDocument;
       for (const ws of [...activeSockets]) {
-        if (!ws.data.subscribedMembers) continue;
+        const actor = ws.data.actor;
+        if (!ws.data.subscribedMembers || !actor) continue;
         const stillActive =
-          (ws.data.actor.isBdfl && !ws.data.actor.isAgent) ||
+          (actor.isBdfl && !actor.isAgent) ||
           membersDoc.members.some(
-            (m) =>
-              m.tokenHash && hashesEqual(m.tokenHash, ws.data.actor.tokenHash),
+            (m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash),
           ) ||
           membersDoc.agents.some((a) =>
-            hashesEqual(a.tokenHash, ws.data.actor.tokenHash),
+            hashesEqual(a.tokenHash, actor.tokenHash),
           );
         if (!stillActive) continue;
         const nextView = projectMembersForActor(
           membersDoc,
-          ws.data.actor,
+          actor,
           rootToken,
           sealKey,
         );
@@ -745,10 +777,13 @@ export function createServer(options: ServerOptions = {}) {
 }
 
 if (import.meta.main) {
-  const development = process.env.NODE_ENV !== "production";
-  const rootToken = resolveRootToken({}, development);
-  const server = createServer({ rootToken, development });
+  const rootToken = resolveRootToken({});
+  const server = createServer({ rootToken });
   console.log(`Server running at ${server.url}`);
   console.log(`MCP endpoint at ${new URL("/mcp", server.url)}`);
-  console.log(`BDFL link: ${new URL(`/auth/${rootToken}`, server.url)}`);
+  if (rootToken) {
+    console.log(`BDFL link: ${new URL(`/auth/${rootToken}`, server.url)}`);
+  } else {
+    console.log("Auth disabled (set ROOT_TOKEN to enable link sign-in)");
+  }
 }

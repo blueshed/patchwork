@@ -1901,4 +1901,84 @@ describe("auth & trust rules", async () => {
       }),
     ).toThrow("Authentication required");
   });
+
+  test("runs completely open when ROOT_TOKEN is unset without leaking members.json", async () => {
+    const openServer = createServer({
+      port: 0,
+      development: true,
+      dataDir: dir,
+      rootToken: null,
+    });
+    try {
+      // GET / renders full app directly with no cookie and no viewer-id on members-card
+      const homeRes = await fetch(openServer.url);
+      expect(homeRes.status).toBe(200);
+      const html = await homeRes.text();
+      expect(html).toContain("<hello-greeting");
+      expect(html).not.toContain("tokenHash");
+      expect(html).not.toContain("tokenSealed");
+      expect(html).not.toContain("viewer-id=");
+
+      // /ws connects and patches normal docs without auth, while refusing raw members patches
+      const ws = await openSocket(openServer.url);
+      try {
+        const snap = nextMessage(ws, (m) => m.doc === "welcome");
+        ws.send(JSON.stringify({ type: "subscribe", doc: "welcome" }));
+        expect((await snap).doc).toBe("welcome");
+
+        const patched = nextMessage(ws, (m) => m.doc === "welcome");
+        ws.send(
+          JSON.stringify({
+            type: "patch",
+            doc: "welcome",
+            patch: [{ op: "replace", path: "/greeting", value: "Open mode works!" }],
+          }),
+        );
+        expect((await patched).patch).toEqual([
+          { op: "replace", path: "/greeting", value: "Open mode works!" },
+        ]);
+
+        const memErr = nextMessage(ws, (m) => m.type === "error");
+        ws.send(
+          JSON.stringify({
+            type: "patch",
+            doc: "members",
+            patch: [{ op: "replace", path: "/members/0/name", value: "Nope" }],
+          }),
+        );
+        expect(String((await memErr).error)).toContain("ROOT_TOKEN");
+      } finally {
+        ws.close();
+      }
+
+      // /mcp works without auth, and get_document("members") returns { authEnabled: false }
+      const mcpMem = await mcpPost(openServer.url, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_document", arguments: { doc: "members" } },
+      });
+      expect(mcpMem.status).toBe(200);
+      expect(
+        JSON.parse(
+          (mcpMem.json?.result as { content: Array<{ text: string }> }).content[0]!.text,
+        ),
+      ).toEqual({ authEnabled: false });
+
+      // /auth/action returns 404 and /auth/:token redirects home
+      const actRes = await fetch(new URL("/auth/action", openServer.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "invite", name: "X" }),
+      });
+      expect(actRes.status).toBe(404);
+      const linkRes = await fetch(new URL("/auth/anything", openServer.url), {
+        redirect: "manual",
+      });
+      expect(linkRes.status).toBe(302);
+      expect(linkRes.headers.get("location")).toBe("/");
+    } finally {
+      openServer.stop(true);
+    }
+  });
 });
