@@ -32,3 +32,11 @@
 {"id":32,"title":"Add Docker deployment (Dockerfile, .dockerignore, compose.yaml, .env.example), GET /health, and automatic DATA_DIR volume seeding","status":"done","created_at":"2026-12-01"}
 {"id":33,"title":"Configure repo as a bun create template with preinstall secret cleanup and postinstall package.json rewrite","status":"done","created_at":"2026-12-01"}
 {"id":34,"title":"Rename project to patchwork, add MIT LICENSE, and publish repository to GitHub (blueshed/patchwork)","status":"done","created_at":"2026-12-01"}
+{"id":35,"title":"Fix stored XSS in isSafeAttrName: refuse all /^on/i and style/srcdoc/URL attrs, rename online/onlineCount to isOnline/activeCount, add /ws+/mcp+SSR XSS tests","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":36,"title":"Add declarative document schemas (src/core/schema.ts) deriving pre-apply patch checks, document validation (removing APP_VALIDATORS), field/collection trust, and MCP descriptions","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":37,"title":"Address collection items by id (keyed collections) so toggling, reordering, and removing need no array-index test guards","status":"done","priority":"high","created_at":"2026-12-01"}
+{"id":38,"title":"Refactor app Web Components to use <template> markup plus concise event handlers (halving checklist-card.ts)","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":39,"title":"Split auth, presence, rate-limit, auth-routes, and members-card (<member-row>/<agent-row>) so every file in src/core/ is under ~400 lines","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":40,"title":"Remove unused SqliteCollection until a real document needs it","status":"done","priority":"low","created_at":"2026-12-01"}
+{"id":41,"title":"Split monolithic src/server.test.ts into co-located story-style test files beside each module","status":"done","priority":"medium","created_at":"2026-12-01"}
+{"id":42,"title":"Rewrite readme.md in plain, dyslexia-friendly English with a simple flow picture up front and protocol detail lower down","status":"done","priority":"medium","created_at":"2026-12-01"}

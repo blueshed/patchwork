@@ -2,75 +2,53 @@ import "@awesome.me/webawesome/dist/components/button/button.js";
 import "@awesome.me/webawesome/dist/components/checkbox/checkbox.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
 import type WaCheckbox from "@awesome.me/webawesome/dist/components/checkbox/checkbox.js";
+import { htmlTemplate } from "../../core/client/template.ts";
 
 export interface ItemToggleEventDetail {
   checked: boolean;
 }
 
+const renderTemplate = htmlTemplate(`
+  <style>
+    :host { display: block; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: var(--wa-space-xs); }
+    .row.done wa-checkbox { opacity: 0.65; text-decoration: line-through; }
+  </style>
+  <div class="row">
+    <wa-checkbox></wa-checkbox>
+    <wa-button appearance="plain" size="small"><wa-icon name="trash-2"></wa-icon></wa-button>
+  </div>
+`);
+
 export class ChecklistItem extends HTMLElement {
   static observedAttributes = ["text", "done"];
 
-  private rowEl: HTMLDivElement;
+  private rowEl: HTMLElement;
   private checkboxEl: WaCheckbox;
   private removeBtnEl: HTMLElement;
 
   constructor() {
     super();
     const shadow = this.attachShadow({ mode: "open" });
+    shadow.append(renderTemplate());
 
-    const style = document.createElement("style");
-    style.textContent = `
-      :host {
-        display: block;
-      }
+    this.rowEl = shadow.querySelector(".row")!;
+    this.checkboxEl = shadow.querySelector("wa-checkbox") as WaCheckbox;
+    this.removeBtnEl = shadow.querySelector("wa-button")!;
 
-      .row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: var(--wa-space-xs);
-      }
-
-      .row.done wa-checkbox {
-        opacity: 0.65;
-        text-decoration: line-through;
-      }
-    `;
-
-    this.rowEl = document.createElement("div");
-    this.rowEl.className = "row";
-
-    this.checkboxEl = document.createElement("wa-checkbox") as WaCheckbox;
     this.checkboxEl.addEventListener("change", () => {
       const checked = this.checkboxEl.checked;
-      // Keep UI aligned with attribute truth until the patch comes back
       this.checkboxEl.checked = this.done;
-      this.dispatchEvent(
-        new CustomEvent<ItemToggleEventDetail>("item-toggle", {
-          bubbles: true,
-          composed: true,
-          detail: { checked },
-        }),
-      );
+      this.dispatchEvent(new CustomEvent<ItemToggleEventDetail>("item-toggle", {
+        bubbles: true,
+        composed: true,
+        detail: { checked },
+      }));
     });
 
-    this.removeBtnEl = document.createElement("wa-button");
-    this.removeBtnEl.setAttribute("appearance", "plain");
-    this.removeBtnEl.setAttribute("size", "small");
-    const trashIcon = document.createElement("wa-icon");
-    trashIcon.setAttribute("name", "trash-2");
-    this.removeBtnEl.append(trashIcon);
     this.removeBtnEl.addEventListener("click", () => {
-      this.dispatchEvent(
-        new CustomEvent("item-remove", {
-          bubbles: true,
-          composed: true,
-        }),
-      );
+      this.dispatchEvent(new CustomEvent("item-remove", { bubbles: true, composed: true }));
     });
-
-    this.rowEl.append(this.checkboxEl, this.removeBtnEl);
-    shadow.append(style, this.rowEl);
   }
 
   get text(): string {

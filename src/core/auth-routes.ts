@@ -1,0 +1,205 @@
+import {
+  applyGroupAction,
+  buildAuthCookie,
+  buildClearAuthCookie,
+  hashToken,
+  MEMBERS_DOC,
+  parseGroupAction,
+  resolveActor,
+  type Actor,
+  type GroupAction,
+  type MembersDocument,
+} from "./auth.ts";
+import { diffJson } from "./json-patch.ts";
+import type { RateLimiter } from "./rate-limit.ts";
+import { renderNotePage } from "./ssr.ts";
+import type { JsonDocumentStore } from "./store.ts";
+
+export const UNAUTHENTICATED_NOTE =
+  "This space is private. Open your personal sign-in link to enter.";
+
+export function isSecureRequest(req: Request): boolean {
+  return (
+    new URL(req.url).protocol === "https:" ||
+    req.headers.get("x-forwarded-proto") === "https"
+  );
+}
+
+export function isSameOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
+}
+
+export function summarizeGroupAction(action: GroupAction): string {
+  switch (action.kind) {
+    case "invite": return `invite ${action.name.trim()}`;
+    case "set-readonly": return `set-readonly ${action.targetId}`;
+    case "clear-readonly": return `clear-readonly ${action.targetId}`;
+    case "remove-member": return `remove-member ${action.targetId}`;
+    case "replace-link": return `replace-link ${action.targetId}`;
+    case "create-agent": return `create-agent ${action.label.trim()}`;
+    case "revoke-agent": return `revoke-agent ${action.agentId}`;
+  }
+}
+
+export interface AuthRoutesDeps {
+  rootToken: string | null;
+  sealKey: Buffer | null;
+  store: JsonDocumentStore;
+  rateLimiter: RateLimiter;
+  getMembersDoc: () => Promise<MembersDocument>;
+  authenticateRequest: (req: Request) => Promise<Actor | null>;
+  enqueueMembersOp: <T>(fn: () => Promise<T>) => Promise<T>;
+  closeRevokedSockets: (revocation: {
+    memberId?: string;
+    tokenHash?: string;
+    reason: string;
+  }) => void;
+  recordActivity: (actor: Actor | null, doc: string, summary: string) => Promise<void>;
+}
+
+export function createAuthRoutes(deps: AuthRoutesDeps) {
+  const {
+    rootToken,
+    sealKey,
+    store,
+    rateLimiter,
+    getMembersDoc,
+    authenticateRequest,
+    enqueueMembersOp,
+    closeRevokedSockets,
+    recordActivity,
+  } = deps;
+
+  return {
+    logout: (req: Request): Response => {
+      if (!isSameOrigin(req)) {
+        return Response.json({ error: "Cross-origin request blocked" }, { status: 403 });
+      }
+      return Response.json(
+        { ok: true },
+        {
+          headers: {
+            "set-cookie": buildClearAuthCookie(isSecureRequest(req)),
+            "cache-control": "no-store",
+          },
+        },
+      );
+    },
+
+    action: async (req: Request): Promise<Response> => {
+      if (!isSameOrigin(req)) {
+        return Response.json({ error: "Cross-origin request blocked" }, { status: 403 });
+      }
+      if (!rootToken || !sealKey) {
+        return Response.json(
+          { error: "Auth is disabled (ROOT_TOKEN is not set)" },
+          { status: 404 },
+        );
+      }
+
+      const actor = await authenticateRequest(req);
+      if (!actor) {
+        return Response.json({ error: "Authentication required" }, { status: 401 });
+      }
+
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return Response.json({ error: "Invalid JSON payload" }, { status: 400 });
+      }
+
+      const action = parseGroupAction(body);
+      if (!action) {
+        return Response.json({ error: "Invalid member action" }, { status: 400 });
+      }
+
+      try {
+        const result = await enqueueMembersOp(async () => {
+          const current = await getMembersDoc();
+          const applied = applyGroupAction(actor, current, action, sealKey);
+          const patch = diffJson(current, applied.next);
+          if (patch.length > 0) await store.patch(MEMBERS_DOC, patch);
+          if (applied.revokeSockets) closeRevokedSockets(applied.revokeSockets);
+          return applied;
+        });
+
+        await recordActivity(actor, MEMBERS_DOC, summarizeGroupAction(action));
+
+        return Response.json({
+          ok: true,
+          ...(result.id ? { id: result.id } : {}),
+          ...(result.link ? { link: result.link } : {}),
+        });
+      } catch (error) {
+        return Response.json(
+          { error: error instanceof Error ? error.message : "Action not permitted" },
+          { status: 403 },
+        );
+      }
+    },
+
+    token: async (req: Request, rawToken: string, ip: string): Promise<Response> => {
+      if (!rootToken) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/", "cache-control": "no-store" },
+        });
+      }
+
+      if (rateLimiter.isLimited(ip)) {
+        return renderNotePage(
+          "Too many invalid sign-in attempts. Please wait a minute.",
+          429,
+        );
+      }
+
+      let token: string;
+      try {
+        token = decodeURIComponent(rawToken);
+      } catch {
+        rateLimiter.recordFailure(ip);
+        return renderNotePage(UNAUTHENTICATED_NOTE, 401);
+      }
+
+      const secure = isSecureRequest(req);
+      const actor = resolveActor(token, await getMembersDoc(), rootToken);
+      if (actor) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: "/",
+            "set-cookie": buildAuthCookie(token, secure),
+            "cache-control": "no-store",
+          },
+        });
+      }
+
+      const tokenHash = hashToken(token);
+      const revokedReason = await enqueueMembersOp(async () => {
+        const latest = await getMembersDoc();
+        const reason = latest.revokedNotes[tokenHash];
+        if (reason === undefined) return null;
+        await store.patch(MEMBERS_DOC, [{ op: "remove", path: `/revokedNotes/${tokenHash}` }]);
+        return reason;
+      });
+
+      if (revokedReason !== null) {
+        return renderNotePage(revokedReason, 410, {
+          "set-cookie": buildClearAuthCookie(secure),
+        });
+      }
+
+      rateLimiter.recordFailure(ip);
+      return renderNotePage(UNAUTHENTICATED_NOTE, 401, {
+        "set-cookie": buildClearAuthCookie(secure),
+      });
+    },
+  };
+}

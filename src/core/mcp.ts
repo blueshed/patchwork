@@ -1,9 +1,11 @@
 import pkg from "../../package.json";
 import { isJsonPatch, type JsonPatchOperation } from "./json-patch.ts";
+import { describeSchemasForMcp, type DocumentSchemas } from "./schema.ts";
 import type { JsonDocumentStore } from "./store.ts";
 
 export interface McpContext {
   store: JsonDocumentStore;
+  schemas?: DocumentSchemas;
   readDocument?: (doc: string) => Promise<unknown>;
   createDocument?: (doc: string, data: unknown) => Promise<unknown>;
   patchDocument?: (doc: string, patch: JsonPatchOperation[]) => Promise<unknown>;
@@ -146,7 +148,10 @@ async function callTool(
 ) {
   switch (name) {
     case "list_documents": {
-      const documents = await ctx.store.listInfo();
+      const documents = (await ctx.store.listInfo()).map((d) => {
+        const schema = ctx.schemas?.[d.name];
+        return schema ? { ...d, schema } : d;
+      });
       return toolText({ documents });
     }
 
@@ -223,8 +228,17 @@ export async function handleMcpMessage(
       case "ping":
         return ok(id, {});
 
-      case "tools/list":
-        return ok(id, { tools: TOOLS });
+      case "tools/list": {
+        const schemaNote = ctx.schemas ? describeSchemasForMcp(ctx.schemas) : "";
+        const tools = schemaNote
+          ? TOOLS.map((t) =>
+              t.name === "patch_document"
+                ? { ...t, description: `${t.description}\n\n${schemaNote}` }
+                : t,
+            )
+          : TOOLS;
+        return ok(id, { tools });
+      }
 
       case "tools/call": {
         const params = req.params ?? {};

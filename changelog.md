@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.12.0] - 2026-12-01
+
+### Security
+- **Blocked all `on*` and dangerous attributes in `isSafeAttrName` (`src/core/client/dom-attrs.ts`):** Refuses every attribute starting with `on` (including newer HTML events like `oncontentvisibilityautostatechange`, `oncommand`, `onfullscreenchange`, and `onwebkitanimationend`) plus `style`, `srcdoc`, `src`, `href`, `xlink:href`, `action`, `formaction`, and `is`. Renamed transient presence fields from `online`/`onlineCount` to `isOnline`/`activeCount`.
+
+### Added
+- **Declarative document schemas (`src/core/schema.ts`, `src/app/views.ts`):** Single schema per document derives pre-apply JSON Patch path rejection (naming the offending path in the error), whole-document validation (replacing `APP_VALIDATORS`), per-document/field/collection write trust rules, and MCP tool/document descriptions.
+- **Keyed collections (`src/core/client/dom-patch.ts`, `data/checklist.json`, `src/app/components/checklist-card.ts`):** Collection items are addressed directly by stable `id` (`/items/<id>`, `/items/<id>/done`, `/items/<id>/order`) with live `order` sorting — eliminating array-index races and `test` guards.
+- **`<template>` Web Components (`src/core/client/template.ts`, `src/app/components/*`, `src/core/client/members-card.ts`, `src/core/client/member-row.ts`, `src/core/client/agent-row.ts`):** Replaced imperative `document.createElement` boilerplate with cached `<template>` cloning and true slotted `<member-row>` / `<agent-row>` incremental updates.
+
+### Changed
+- **Modularized `src/core/` so every source file is under 400 lines:** Split `auth.ts` into `crypto.ts`, `presence.ts`, and `auth.ts`; split `server.ts` into `rate-limit.ts`, `auth-routes.ts`, and `server.ts`; split `dom-patch.ts` with `dom-attrs.ts`; split `members-card.ts` into `members-card.ts`, `member-row.ts`, and `agent-row.ts`.
+- **Co-located story-style test suite:** Replaced monolithic `src/server.test.ts` with 10 focused test files alongside their modules (`json-patch`, `schema`, `store`, `dom-patch`, `icons`, `auth`, `ssr`, `ws-hub`, `mcp`, and `app`).
+- **Plain-English `readme.md`:** Rewrote documentation with what you can do up front, a simple flow diagram, short scannable sections, and technical reference lower down.
+
+### Removed
+- Removed unused `src/core/sqlite-collection.ts`.
+
 ## [0.11.0] - 2026-12-01
 
 ### Added

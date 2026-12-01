@@ -1,5 +1,5 @@
 import index from "./app/index.html";
-import { APP_VALIDATORS, APP_VIEWS } from "./app/views.ts";
+import { APP_SCHEMAS, APP_VIEWS } from "./app/views.ts";
 import {
   createAppServer,
   resolveRootToken,
@@ -13,7 +13,7 @@ export function createServer(options: ServerOptions = {}) {
   return createAppServer({
     html: index,
     views: APP_VIEWS,
-    validators: APP_VALIDATORS,
+    schemas: APP_SCHEMAS,
     ...options,
   });
 }

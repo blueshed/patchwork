@@ -1,51 +1,87 @@
 import { isRecord } from "../core/json-patch.ts";
-import type { DocumentValidator, ViewDefinition } from "../core/store.ts";
+import type { DocumentSchemas } from "../core/schema.ts";
+import type { ViewDefinition } from "../core/store.ts";
 
-export const APP_VALIDATORS: Record<string, DocumentValidator> = {
-  welcome(data) {
-    if (!isRecord(data)) {
-      throw new Error("welcome document must be a JSON object");
-    }
-    if ("greeting" in data && typeof data.greeting !== "string") {
-      throw new Error("welcome.greeting must be a string");
-    }
-    if ("toastCount" in data && typeof data.toastCount !== "number") {
-      throw new Error("welcome.toastCount must be a number");
-    }
+export const APP_SCHEMAS: DocumentSchemas = {
+  welcome: {
+    description: "Greeting banner and shared toast counter",
+    fields: {
+      greeting: { type: "string", required: true, nonEmpty: true },
+      status: { type: "string" },
+      icon: { type: "string" },
+      buttonLabel: { type: "string" },
+      toastCount: { type: "number", min: 0 },
+    },
   },
-  checklist(data) {
-    if (!isRecord(data)) {
-      throw new Error("checklist document must be a JSON object");
-    }
-    if (!Array.isArray(data.items)) {
-      throw new Error("checklist.items must be an array");
-    }
-    for (const item of data.items) {
-      if (
-        !isRecord(item) ||
-        typeof item.id !== "string" ||
-        typeof item.text !== "string"
-      ) {
-        throw new Error(
-          "Each checklist item must be an object with string id and text",
-        );
-      }
-    }
+  checklist: {
+    description: "Shared checklist with items keyed by id",
+    fields: {
+      title: { type: "string", nonEmpty: true },
+      icon: { type: "string" },
+    },
+    collections: {
+      items: {
+        kind: "keyed",
+        description: "Checklist items keyed by stable id",
+        fields: {
+          text: { type: "string", required: true, nonEmpty: true },
+          done: { type: "boolean", required: true },
+          order: { type: "number" },
+        },
+      },
+    },
+  },
+  workspace: {
+    description: "Page layout linking cards via doc:// refs",
+    collections: {
+      cards: {
+        kind: "array",
+        description: "Ordered card elements on the page",
+        fields: {
+          tag: { type: "string", required: true, nonEmpty: true },
+          ref: { type: "string", required: true, nonEmpty: true },
+          dataItemTag: { type: "string" },
+          dataItemsTag: { type: "string" },
+          dataMembersTag: { type: "string" },
+          dataAgentsTag: { type: "string" },
+        },
+      },
+    },
   },
 };
+
+interface NormalizedItem {
+  id: string;
+  text: string;
+  done: boolean;
+  order: number;
+}
+
+function readChecklistItems(checklist: unknown): NormalizedItem[] {
+  if (!isRecord(checklist) || !isRecord(checklist.items)) return [];
+  return Object.entries(checklist.items)
+    .filter(([, value]) => isRecord(value))
+    .map(([id, value], idx) => {
+      const rec = value as Record<string, unknown>;
+      return {
+        id,
+        text: typeof rec.text === "string" ? rec.text : "",
+        done: rec.done === true,
+        order: typeof rec.order === "number" ? rec.order : idx + 1,
+      };
+    })
+    .sort((a, b) =>
+      a.order !== b.order ? a.order - b.order : a.id.localeCompare(b.id),
+    );
+}
 
 export const APP_VIEWS: ViewDefinition[] = [
   {
     name: "summary",
     deps: ["welcome", "checklist"],
     compute({ welcome, checklist }) {
-      const items =
-        isRecord(checklist) && Array.isArray(checklist.items)
-          ? checklist.items
-          : [];
-      const done = items.filter(
-        (item) => isRecord(item) && item.done === true,
-      ).length;
+      const items = readChecklistItems(checklist);
+      const done = items.filter((item) => item.done).length;
       const total = items.length;
       const toastCount =
         isRecord(welcome) && typeof welcome.toastCount === "number"
@@ -71,18 +107,13 @@ export const APP_VIEWS: ViewDefinition[] = [
     deps: ["checklist"],
     parameterized: true,
     compute({ checklist }, params) {
-      const allItems =
-        isRecord(checklist) && Array.isArray(checklist.items)
-          ? checklist.items.filter(isRecord)
-          : [];
+      const allItems = readChecklistItems(checklist);
       const q = (params.get("q") ?? "").trim().toLowerCase();
       const doneFilter = params.get("done");
       const filtered = allItems.filter((item) => {
-        if (doneFilter === "true" && item.done !== true) return false;
-        if (doneFilter === "false" && item.done === true) return false;
-        if (q && !String(item.text ?? "").toLowerCase().includes(q)) {
-          return false;
-        }
+        if (doneFilter === "true" && !item.done) return false;
+        if (doneFilter === "false" && item.done) return false;
+        if (q && !item.text.toLowerCase().includes(q)) return false;
         return true;
       });
 

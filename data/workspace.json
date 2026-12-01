@@ -15,7 +15,9 @@
     },
     {
       "tag": "members-card",
-      "ref": "doc://members"
+      "ref": "doc://members",
+      "dataMembersTag": "member-row",
+      "dataAgentsTag": "agent-row"
     }
   ]
 }

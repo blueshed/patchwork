@@ -61,6 +61,7 @@ class HtmlNode implements DomElementLike {
   readonly tagName: string;
   readonly attrs = new Map<string, string>();
   readonly children: HtmlNode[] = [];
+  parent: HtmlNode | null = null;
   textContent: string | null = null;
   readonly ownerDocument = {
     createElement: (tagName: string) => new HtmlNode(tagName),
@@ -92,7 +93,10 @@ class HtmlNode implements DomElementLike {
   }
 
   appendChild<T extends DomElementLike>(node: T): T {
-    this.children.push(node as unknown as HtmlNode);
+    const child = node as unknown as HtmlNode;
+    child.remove();
+    child.parent = this;
+    this.children.push(child);
     return node;
   }
 
@@ -100,13 +104,21 @@ class HtmlNode implements DomElementLike {
     node: T,
     ref: DomElementLike | null,
   ): T {
+    const child = node as unknown as HtmlNode;
+    child.remove();
+    child.parent = this;
     const idx = ref ? this.children.indexOf(ref as unknown as HtmlNode) : -1;
-    if (idx === -1) this.children.push(node as unknown as HtmlNode);
-    else this.children.splice(idx, 0, node as unknown as HtmlNode);
+    if (idx === -1) this.children.push(child);
+    else this.children.splice(idx, 0, child);
     return node;
   }
 
-  remove(): void {}
+  remove(): void {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx !== -1) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
 
   toInnerHtml(): string {
     return this.children.map((child) => child.toOuterHtml()).join("");

@@ -2,127 +2,93 @@ import {
   isRecord,
   parseArrayIndex,
   parsePointer,
-  VALID_DOC_NAME,
   type JsonPatchOperation,
 } from "../json-patch.ts";
+import {
+  isReservedAttribute,
+  isSafeAttrName,
+  parseDocRef,
+  resolveItemTag,
+  setJsonAttribute,
+  toKebabCase,
+  type DomElementLike,
+} from "./dom-attrs.ts";
 
-const CUSTOM_ELEMENT_TAG_RE = /^[a-z][a-z0-9]*-[a-z0-9-]*$/i;
-const SAFE_BUILTIN_TAGS = new Set(["div", "span", "li"]);
-const VALID_ATTR_RE = /^[a-z][a-z0-9:-]*$/i;
-const UNSAFE_EVENT_ATTR_RE =
-  /^on(?:abort|animation|auxclick|before|blur|cancel|canplay|change|click|close|context|copy|cue|cut|dblclick|drag|drop|duration|emptied|ended|error|focus|form|gotpointer|hash|input|invalid|key|load|lostpointer|message|mouse|offline|online|page|paste|pause|play|pointer|popstate|progress|ratechange|reset|resize|scroll|security|seek|select|slot|stalled|storage|submit|suspend|timeupdate|toggle|touch|transition|unload|volume|waiting|wheel)/i;
+export {
+  isSafeAttrName,
+  parseDocRef,
+  resolveItemTag,
+  setJsonAttribute,
+  toKebabCase,
+  type DomElementLike,
+} from "./dom-attrs.ts";
 
-export interface DomElementLike {
-  readonly tagName: string;
-  readonly children: ArrayLike<DomElementLike>;
-  readonly ownerDocument: {
-    createElement(tagName: string): DomElementLike;
-  };
-  textContent: string | null;
-  getAttribute(name: string): string | null;
-  setAttribute(name: string, value: string): void;
-  removeAttribute(name: string): void;
-  getAttributeNames(): string[];
-  appendChild<T extends DomElementLike>(node: T): T;
-  insertBefore<T extends DomElementLike>(
-    node: T,
-    child: DomElementLike | null,
-  ): T;
-  remove(): void;
+function keyedMarkerAttr(slotName: string): string {
+  return `data-${toKebabCase(slotName)}-keyed`;
 }
 
-export function toKebabCase(key: string): string {
-  return key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-}
-
-export function isSafeAttrName(name: string): boolean {
-  if (!VALID_ATTR_RE.test(name)) return false;
-  if (name.toLowerCase() === "srcdoc") return false;
-  if (UNSAFE_EVENT_ATTR_RE.test(name)) return false;
-  return true;
-}
-
-export function parseDocRef(value: unknown): string | null {
-  if (typeof value !== "string" || !value.startsWith("doc://")) return null;
-  const target = value.slice("doc://".length);
-  const qIdx = target.indexOf("?");
-  const name = qIdx === -1 ? target : target.slice(0, qIdx);
-  if (!VALID_DOC_NAME.test(name)) return null;
-  if (qIdx !== -1 && /[\s<>"]/.test(target.slice(qIdx + 1))) return null;
-  return target;
-}
-
-export function resolveItemTag(
-  root: Pick<DomElementLike, "getAttribute">,
-  slotName: string,
-  value?: unknown,
-): string {
-  const raw =
-    (isRecord(value) && typeof value.tag === "string" ? value.tag : null) ??
-    root.getAttribute(`data-${toKebabCase(slotName)}-tag`) ??
-    root.getAttribute("data-item-tag") ??
-    "div";
-  const lower = raw.toLowerCase();
-  return CUSTOM_ELEMENT_TAG_RE.test(lower) || SAFE_BUILTIN_TAGS.has(lower)
-    ? lower
-    : "div";
-}
-
-function isReservedAttribute(name: string): boolean {
-  return name === "slot" || name.startsWith("data-");
-}
-
-export function setJsonAttribute(
-  el: DomElementLike,
-  key: string,
-  value: unknown,
-): void {
-  if (key === "tag") return;
-  if (key === "ref") {
-    const doc = parseDocRef(value);
-    if (doc) {
-      el.setAttribute("data-doc", doc);
-      return;
-    }
-    if (value === null || value === undefined || value === false) {
-      el.removeAttribute("data-doc");
-      el.removeAttribute("ref");
-      return;
-    }
-  }
-  const attr = toKebabCase(key);
-  if (!isSafeAttrName(attr)) return;
-  if (value === null || value === undefined || value === false) {
-    el.removeAttribute(attr);
-  } else if (value === true) {
-    el.setAttribute(attr, "");
-  } else if (typeof value === "string" || typeof value === "number") {
-    el.setAttribute(attr, String(value));
-  }
-}
-
-function getSlotChildren(
+function isKeyedSlot(
   root: DomElementLike,
   slotName: string,
-): DomElementLike[] {
+  items: DomElementLike[],
+  keyOrIndex: string,
+): boolean {
+  if (root.getAttribute(keyedMarkerAttr(slotName)) !== null) return true;
+  if (items.some((c) => c.getAttribute("data-key") !== null)) return true;
+  return keyOrIndex !== "-" && !/^(?:0|[1-9][0-9]*)$/.test(keyOrIndex);
+}
+
+function getSlotChildren(root: DomElementLike, slotName: string): DomElementLike[] {
   const matched: DomElementLike[] = [];
   for (let i = 0; i < root.children.length; i++) {
     const child = root.children[i]!;
-    if (child.getAttribute("slot") === slotName) {
-      matched.push(child);
-    }
+    if (child.getAttribute("slot") === slotName) matched.push(child);
   }
   return matched;
+}
+
+function getNumericOrder(el: DomElementLike): number | null {
+  const raw = el.getAttribute("order");
+  if (raw === null || raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+function insertByOrder(root: DomElementLike, slotName: string, itemEl: DomElementLike): void {
+  const myOrder = getNumericOrder(itemEl);
+  const myKey = itemEl.getAttribute("data-key") ?? "";
+  const siblings = getSlotChildren(root, slotName).filter((c) => c !== itemEl);
+
+  if (myOrder !== null) {
+    for (const sib of siblings) {
+      const sibOrder = getNumericOrder(sib);
+      const sibKey = sib.getAttribute("data-key") ?? "";
+      if (sibOrder === null || myOrder < sibOrder || (myOrder === sibOrder && myKey < sibKey)) {
+        root.insertBefore(itemEl, sib);
+        return;
+      }
+    }
+  }
+  root.appendChild(itemEl);
 }
 
 function syncElementFields(
   el: DomElementLike,
   data: Record<string, unknown>,
   isChildItem = false,
+  itemKey?: string,
 ): void {
   const isDocLink = isChildItem && parseDocRef(data.ref) !== null;
   const desiredAttrs = new Set<string>();
   const desiredSlots = new Set<string>();
+
+  if (itemKey !== undefined) {
+    el.setAttribute("data-key", itemKey);
+    if (data.id === undefined) {
+      el.setAttribute("id", itemKey);
+      desiredAttrs.add("id");
+    }
+  }
 
   for (const [key, value] of Object.entries(data)) {
     if (key === "tag") continue;
@@ -130,28 +96,22 @@ function syncElementFields(
       if (isDocLink) continue;
       desiredSlots.add(key);
       syncSlotArray(el, key, value);
-    } else if (
-      typeof value === "string" ||
-      typeof value === "number" ||
-      typeof value === "boolean"
-    ) {
-      const attr =
-        key === "ref" && parseDocRef(value) ? "data-doc" : toKebabCase(key);
-      if (isSafeAttrName(attr) && value !== false) {
-        desiredAttrs.add(attr);
-      }
+    } else if (!isChildItem && isRecord(value)) {
+      if (isDocLink) continue;
+      desiredSlots.add(key);
+      syncSlotMap(el, key, value);
+    } else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      const attr = key === "ref" && parseDocRef(value) ? "data-doc" : toKebabCase(key);
+      if (isSafeAttrName(attr) && value !== false) desiredAttrs.add(attr);
       setJsonAttribute(el, key, value);
     }
   }
 
-  // Linked child elements own their own attributes/children via their [data-doc] stream
   if (isDocLink) return;
 
   for (const existing of el.getAttributeNames()) {
     if (isReservedAttribute(existing)) continue;
-    if (!desiredAttrs.has(existing)) {
-      el.removeAttribute(existing);
-    }
+    if (!desiredAttrs.has(existing)) el.removeAttribute(existing);
   }
 
   if (!isChildItem) {
@@ -159,13 +119,9 @@ function syncElementFields(
     for (let i = 0; i < el.children.length; i++) {
       const child = el.children[i]!;
       const slot = child.getAttribute("slot");
-      if (slot && !desiredSlots.has(slot)) {
-        toRemove.push(child);
-      }
+      if (slot && !desiredSlots.has(slot)) toRemove.push(child);
     }
-    for (const child of toRemove) {
-      child.remove();
-    }
+    for (const child of toRemove) child.remove();
   }
 }
 
@@ -173,24 +129,24 @@ function createItemElement(
   root: DomElementLike,
   slotName: string,
   value: unknown,
+  itemKey?: string,
 ): DomElementLike {
-  const el = root.ownerDocument.createElement(
-    resolveItemTag(root, slotName, value),
-  );
+  const el = root.ownerDocument.createElement(resolveItemTag(root, slotName, value));
   el.setAttribute("slot", slotName);
   if (isRecord(value)) {
-    syncElementFields(el, value, true);
+    syncElementFields(el, value, true, itemKey);
   } else {
+    if (itemKey !== undefined) {
+      el.setAttribute("data-key", itemKey);
+      el.setAttribute("id", itemKey);
+    }
     setJsonAttribute(el, "value", value);
   }
   return el;
 }
 
-function syncSlotArray(
-  root: DomElementLike,
-  slotName: string,
-  values: unknown[],
-): void {
+function syncSlotArray(root: DomElementLike, slotName: string, values: unknown[]): void {
+  root.removeAttribute(keyedMarkerAttr(slotName));
   const existing = getSlotChildren(root, slotName);
 
   for (let i = 0; i < values.length; i++) {
@@ -198,11 +154,8 @@ function syncSlotArray(
     const current = existing[i];
     const desiredTag = resolveItemTag(root, slotName, value);
     if (current && current.tagName.toLowerCase() === desiredTag) {
-      if (isRecord(value)) {
-        syncElementFields(current, value, true);
-      } else {
-        setJsonAttribute(current, "value", value);
-      }
+      if (isRecord(value)) syncElementFields(current, value, true);
+      else setJsonAttribute(current, "value", value);
     } else {
       const created = createItemElement(root, slotName, value);
       if (current) {
@@ -214,59 +167,80 @@ function syncSlotArray(
     }
   }
 
-  for (let i = values.length; i < existing.length; i++) {
-    existing[i]!.remove();
+  for (let i = values.length; i < existing.length; i++) existing[i]!.remove();
+}
+
+function syncSlotMap(root: DomElementLike, slotName: string, map: Record<string, unknown>): void {
+  root.setAttribute(keyedMarkerAttr(slotName), "");
+  const byKey = new Map<string, DomElementLike>();
+  for (const child of getSlotChildren(root, slotName)) {
+    const k = child.getAttribute("data-key");
+    if (k !== null) byKey.set(k, child);
+    else child.remove();
+  }
+
+  const entries = Object.entries(map).sort(([ka, va], [kb, vb]) => {
+    const oa = isRecord(va) && typeof va.order === "number" ? va.order : null;
+    const ob = isRecord(vb) && typeof vb.order === "number" ? vb.order : null;
+    if (oa !== null && ob !== null && oa !== ob) return oa - ob;
+    if (oa !== null && ob === null) return -1;
+    if (oa === null && ob !== null) return 1;
+    return ka.localeCompare(kb);
+  });
+
+  const keep = new Set<string>();
+  for (const [key, value] of entries) {
+    keep.add(key);
+    const existing = byKey.get(key);
+    const desiredTag = resolveItemTag(root, slotName, value);
+    let el: DomElementLike;
+    if (existing && existing.tagName.toLowerCase() === desiredTag) {
+      if (isRecord(value)) syncElementFields(existing, value, true, key);
+      else setJsonAttribute(existing, "value", value);
+      el = existing;
+    } else {
+      if (existing) existing.remove();
+      el = createItemElement(root, slotName, value, key);
+    }
+    root.appendChild(el);
+  }
+
+  for (const [key, child] of byKey) {
+    if (!keep.has(key)) child.remove();
   }
 }
 
 function readElementAsJson(el: DomElementLike): Record<string, unknown> {
-  const result: Record<string, unknown> = {
-    tag: el.tagName.toLowerCase(),
-  };
+  const result: Record<string, unknown> = { tag: el.tagName.toLowerCase() };
   const linkedDoc = el.getAttribute("data-doc");
   if (linkedDoc) {
     result.ref = `doc://${linkedDoc}`;
     for (const name of el.getAttributeNames()) {
-      if (name === "data-doc" || name === "data-rev" || !name.startsWith("data-")) {
-        continue;
-      }
+      if (name === "data-doc" || name === "data-rev" || !name.startsWith("data-")) continue;
       const raw = el.getAttribute(name);
       if (raw !== null) result[name] = raw;
     }
     return result;
   }
-
   for (const name of el.getAttributeNames()) {
     if (isReservedAttribute(name)) continue;
     const raw = el.getAttribute(name);
-    if (raw !== null) {
-      result[name] = raw === "" ? true : raw;
-    }
+    if (raw !== null) result[name] = raw === "" ? true : raw;
   }
   return result;
 }
 
-function applySingleOp(
-  root: DomElementLike,
-  op: JsonPatchOperation,
-): void {
+function applySingleOp(root: DomElementLike, op: JsonPatchOperation): void {
   const segments = parsePointer(op.path);
-
-  // Single-field text binding (e.g. <title data-doc="welcome" data-field="greeting">)
   const boundField = root.getAttribute("data-field");
+
   if (boundField) {
-    if (
-      segments.length === 0 &&
-      (op.op === "replace" || op.op === "add") &&
-      isRecord(op.value)
-    ) {
+    if (segments.length === 0 && (op.op === "replace" || op.op === "add") && isRecord(op.value)) {
       const value = op.value[boundField];
-      root.textContent =
-        value === null || value === undefined ? "" : String(value);
+      root.textContent = value === null || value === undefined ? "" : String(value);
     } else if (segments.length === 1 && segments[0] === boundField) {
       if (op.op === "add" || op.op === "replace") {
-        root.textContent =
-          op.value === null || op.value === undefined ? "" : String(op.value);
+        root.textContent = op.value === null || op.value === undefined ? "" : String(op.value);
       } else if (op.op === "remove") {
         root.textContent = "";
       }
@@ -274,7 +248,6 @@ function applySingleOp(
     return;
   }
 
-  // Root-level snapshot replace/add
   if (segments.length === 0) {
     if ((op.op === "replace" || op.op === "add") && isRecord(op.value)) {
       syncElementFields(root, op.value);
@@ -282,43 +255,52 @@ function applySingleOp(
     return;
   }
 
-  // Top-level property: /<field>
   if (segments.length === 1) {
     const field = segments[0]!;
     if (op.op === "add" || op.op === "replace") {
-      if (Array.isArray(op.value)) {
-        syncSlotArray(root, field, op.value);
-      } else {
-        setJsonAttribute(root, field, op.value);
-      }
+      if (Array.isArray(op.value)) syncSlotArray(root, field, op.value);
+      else if (isRecord(op.value)) syncSlotMap(root, field, op.value);
+      else setJsonAttribute(root, field, op.value);
     } else if (op.op === "remove") {
       root.removeAttribute(toKebabCase(field));
-      for (const child of getSlotChildren(root, field)) {
-        child.remove();
-      }
+      for (const child of getSlotChildren(root, field)) child.remove();
     }
     return;
   }
 
-  // Array item: /<slot>/<index>
   if (segments.length === 2) {
-    const [slotName, indexSeg] = segments as [string, string];
+    const [slotName, keySeg] = segments as [string, string];
     const items = getSlotChildren(root, slotName);
 
-    if (op.op === "add") {
-      const idx = parseArrayIndex(indexSeg, items.length, true);
-      const itemEl = createItemElement(root, slotName, op.value);
-      if (idx >= items.length) {
-        root.appendChild(itemEl);
-      } else {
-        root.insertBefore(itemEl, items[idx]!);
+    if (isKeyedSlot(root, slotName, items, keySeg)) {
+      const existing = items.find((c) => c.getAttribute("data-key") === keySeg);
+      if (op.op === "add" || op.op === "replace") {
+        const desiredTag = resolveItemTag(root, slotName, op.value);
+        let el: DomElementLike;
+        if (existing && existing.tagName.toLowerCase() === desiredTag) {
+          if (isRecord(op.value)) syncElementFields(existing, op.value, true, keySeg);
+          else setJsonAttribute(existing, "value", op.value);
+          el = existing;
+        } else {
+          if (existing) existing.remove();
+          el = createItemElement(root, slotName, op.value, keySeg);
+        }
+        insertByOrder(root, slotName, el);
+      } else if (op.op === "remove") {
+        existing?.remove();
       }
+      return;
+    }
+
+    if (op.op === "add") {
+      const idx = parseArrayIndex(keySeg, items.length, true);
+      const itemEl = createItemElement(root, slotName, op.value);
+      if (idx >= items.length) root.appendChild(itemEl);
+      else root.insertBefore(itemEl, items[idx]!);
     } else if (op.op === "remove") {
-      const idx = parseArrayIndex(indexSeg, items.length, false);
-      items[idx]!.remove();
+      items[parseArrayIndex(keySeg, items.length, false)]!.remove();
     } else if (op.op === "replace") {
-      const idx = parseArrayIndex(indexSeg, items.length, false);
-      const target = items[idx]!;
+      const target = items[parseArrayIndex(keySeg, items.length, false)]!;
       const desiredTag = resolveItemTag(root, slotName, op.value);
       if (target.tagName.toLowerCase() !== desiredTag) {
         const replacement = createItemElement(root, slotName, op.value);
@@ -334,36 +316,34 @@ function applySingleOp(
       if (fromSegs.length === 2) {
         const [fromSlot, fromIdxSeg] = fromSegs as [string, string];
         const fromItems = getSlotChildren(root, fromSlot);
-        const fromIdx = parseArrayIndex(fromIdxSeg, fromItems.length, false);
-        const source = fromItems[fromIdx]!;
+        const source = fromItems[parseArrayIndex(fromIdxSeg, fromItems.length, false)]!;
         if (op.op === "move") {
           source.setAttribute("slot", slotName);
           source.remove();
-          const updatedItems = getSlotChildren(root, slotName);
-          const idx = parseArrayIndex(indexSeg, updatedItems.length, true);
-          if (idx >= updatedItems.length) {
-            root.appendChild(source);
-          } else {
-            root.insertBefore(source, updatedItems[idx]!);
-          }
+          const updated = getSlotChildren(root, slotName);
+          const idx = parseArrayIndex(keySeg, updated.length, true);
+          if (idx >= updated.length) root.appendChild(source);
+          else root.insertBefore(source, updated[idx]!);
         } else {
-          const data = readElementAsJson(source);
-          applySingleOp(root, { op: "add", path: op.path, value: data });
+          applySingleOp(root, { op: "add", path: op.path, value: readElementAsJson(source) });
         }
       }
     }
     return;
   }
 
-  // Array item field: /<slot>/<index>/<field>
   if (segments.length === 3) {
-    const [slotName, indexSeg, field] = segments as [string, string, string];
+    const [slotName, keySeg, field] = segments as [string, string, string];
     const items = getSlotChildren(root, slotName);
-    const idx = parseArrayIndex(indexSeg, items.length, false);
-    const target = items[idx]!;
+    const keyed = isKeyedSlot(root, slotName, items, keySeg);
+    const target = keyed
+      ? items.find((c) => c.getAttribute("data-key") === keySeg)
+      : items[parseArrayIndex(keySeg, items.length, false)];
+    if (!target) return;
 
     if (op.op === "add" || op.op === "replace") {
       setJsonAttribute(target, field, op.value);
+      if (keyed && field === "order") insertByOrder(root, slotName, target);
     } else if (op.op === "remove") {
       if (field === "ref") {
         target.removeAttribute("data-doc");
@@ -374,11 +354,6 @@ function applySingleOp(
   }
 }
 
-export function applyPatchToElement(
-  root: DomElementLike,
-  patch: JsonPatchOperation[],
-): void {
-  for (const op of patch) {
-    applySingleOp(root, op);
-  }
+export function applyPatchToElement(root: DomElementLike, patch: JsonPatchOperation[]): void {
+  for (const op of patch) applySingleOp(root, op);
 }

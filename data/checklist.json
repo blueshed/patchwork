@@ -1,31 +1,31 @@
 {
   "title": "Live Checklist",
   "icon": "check",
-  "items": [
-    {
-      "id": "1",
+  "items": {
+    "1": {
       "text": "Serve HTML with Bun",
-      "done": true
+      "done": true,
+      "order": 1
     },
-    {
-      "id": "2",
+    "2": {
       "text": "Sync state with RFC 6902 JSON Patch",
-      "done": true
+      "done": true,
+      "order": 2
     },
-    {
-      "id": "3",
+    "3": {
       "text": "Control live UI via MCP",
-      "done": false
+      "done": false,
+      "order": 3
     },
-    {
-      "id": "04538af6-4276-4a3a-809a-45d8148e2db3",
+    "04538af6-4276-4a3a-809a-45d8148e2db3": {
       "text": "Another wow",
-      "done": true
+      "done": true,
+      "order": 4
     },
-    {
-      "id": "6a78cef1-d283-45cc-ad65-41f1021bb948",
-      "text": "ws rewrite",
-      "done": false
+    "c6a137e6-93a6-46b6-a621-17afda6b6256": {
+      "text": "Towards 1.0",
+      "done": true,
+      "order": 5
     }
-  ]
+  }
 }
