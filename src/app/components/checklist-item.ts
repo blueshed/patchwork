@@ -2,7 +2,7 @@ import "@awesome.me/webawesome/dist/components/button/button.js";
 import "@awesome.me/webawesome/dist/components/checkbox/checkbox.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
 import type WaCheckbox from "@awesome.me/webawesome/dist/components/checkbox/checkbox.js";
-import { htmlTemplate } from "../../core/client/template.ts";
+import { htmlTemplate } from "patchwork/client";
 
 export interface ItemToggleEventDetail {
   checked: boolean;

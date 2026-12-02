@@ -5,7 +5,7 @@ Build small, live multiplayer web apps with plain JSON files and native Web Comp
 - **No React, no build config, no database setup.** Your data lives in `data/*.json`.
 - **Live for everyone.** When one person clicks a checkbox, every open browser tab updates right away.
 - **Built for AI agents too.** Claude, Cursor, or any MCP client can read and edit the same live documents.
-- **Rules in one place.** Declare fields, roles, state transitions, server-filled values, and cross-document stock/balance effects once — enforced across SSR, WebSockets, and MCP.
+- **Rules in one place.** Declare fields, roles, state transitions, server-filled values, cross-document references, remove guards, and stock/balance effects once — enforced across SSR, WebSockets, and MCP.
 - **Private when you want it.** Leave it open for quick demos, or set one secret (`ROOT_TOKEN`) to turn on passwordless invite links, strict roles, and single-item capability links.
 
 ## Try It in 30 Seconds
@@ -24,6 +24,8 @@ bun create blueshed/patchwork my-app
 cd my-app
 bun run dev
 ```
+
+New apps depend on `patchwork` as a package (`github:blueshed/patchwork`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and picks up core fixes by upgrading.
 
 ### Run With Docker
 
@@ -62,15 +64,15 @@ Every edit — from a browser click or an AI agent — follows the same short pa
 - **HTML holds the live state.** The server writes your JSON directly onto HTML attributes and slotted child elements. You can inspect live app state in browser DevTools.
 - **Web Components only draw the UI.** Each component uses a small HTML `<template>` and updates when its attributes or slotted children change.
 - **Items use stable IDs.** Collection items are keyed by `id` (not array positions), so two people can tick, add, and reorder items at the same time without stepping on each other.
-- **One schema rules everything.** Each document declares its fields, collections, server-filled values (`sequence`, `secret`, `actor`, `copy`, `product`, `sum`), state transitions (`moves`), immutability (`immutable`, `editableWhen`), and atomic cross-document effects (`NumericEffect`). Unknown fields and illegal moves are refused before anything is saved.
-- **UI buttons stay in sync with rules.** For rule-bearing documents, the server automatically projects viewer-specific affordances (`allowedMoves`, `canRemove`, `editableFields`, `canAdd*`) onto Light DOM attributes — never saved to disk — so components hide disallowed controls without copying role checks.
+- **One schema rules everything.** Each document declares its fields, collections, server-filled values (`sequence`, `secret`, `actor`, `copy`, `product`, `sum`), state transitions (`moves`), immutability (`immutable`, `editableWhen`), cross-document references (`ref` with optional `where`), member role checks (`hasRole`), remove guards (`preventRemoveWhen`), and atomic cross-document effects (`NumericEffect`). Unknown fields, broken references, and illegal moves are refused before anything is saved.
+- **UI buttons stay in sync with rules.** For rule-bearing documents, the server automatically projects viewer-specific affordances (`allowedMoves`, `canRemove`, `editableFields`, `canAdd*`) onto Light DOM attributes — never saved to disk — and re-syncs `canRemove` live when referencing documents change.
 - **Safe by default.** Every `on*` event attribute, `style`, `srcdoc`, and unsafe tag is refused across WebSockets, MCP, and server HTML rendering.
 
 ---
 
 ## Make It Yours
 
-All reusable runtime code lives in `src/core/`. Your app lives in `data/` and `src/app/`.
+Import the runtime from `patchwork` (server & schemas), `patchwork/client` (DOM sync, `<template>`, icons, JSON Patch helpers), and `patchwork/client/members-card` (Members modal). Your app lives in `data/` and `src/app/`.
 
 To add a new feature:
 
@@ -95,7 +97,7 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 
 - **No passwords.** Opening a personal link sets a year-long `HttpOnly` cookie and redirects to `/`.
 - **Invite by name.** Click the top-right Members button to invite friends, see who is online right now, replace lost links, or make someone read-only with a reason.
-- **Strict roles & parties.** Point `rolesSource` at any document (like `staff.json`) and use `{ role: "kitchen" }`, `{ party: "supplier" }`, `"bdfl"`, `"all"`, `"public"`, or `{ any: [...] }` in schemas and views. Role and party rules are strictly checked — even the BDFL cannot silently bypass someone else's role or party rule.
+- **Strict roles & parties.** Point `rolesSource` at any document (like `staff.json`) and use `{ role: "kitchen" }`, `{ party: "supplier" }`, `"bdfl"`, `"all"`, `"public"`, or `{ any: [...] }` in schemas and views. Role and party rules are strictly checked — even the BDFL cannot silently bypass someone else's role or party rule. Use `hasRole` on any member-id field (like `supplier`) to refuse assigning someone who doesn't hold that role.
 - **Live permission changes.** Removing a member's role immediately revokes their open WebSocket subscriptions (`revoked-doc`) and updates their projected affordances live. Workspace cards and MCP tool/document listings also hide anything the caller cannot read.
 - **Single-item capability links.** Mark a secret field with `capabilityField` (e.g. an order's random `code`) so a visitor with `?code=<secret>` or `x-capability-code` can view and act (`"holder"`) on that one item over HTTP and WebSocket — without seeing anything else.
 - **Agent links.** Each member can create up to 10 labelled links for AI agents. Agent links inherit that member's roles and read/write permissions, cannot change group membership, and can be revoked anytime.
@@ -109,13 +111,22 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 | --- | --- |
 | `bun run dev` | Start the dev server with live reload (`http://localhost:3000`) |
 | `bun run start` | Start the production server |
-| `bun run mcp` | Run the local stdio MCP bridge (connects to `PATCHWORK_SERVER_URL`) |
+| `bun run mcp` | Run the local stdio MCP bridge (`patchwork-mcp`, connects to `PATCHWORK_SERVER_URL`) |
 | `bun run typecheck` | Check TypeScript types with Bun (`bun check`) |
 | `bun run test` | Run all tests (`bun test` or `bun test --coverage`) |
 
 ---
 
 ## Technical Reference
+
+### Package Exports
+
+| Import | Contents |
+| --- | --- |
+| `patchwork` | `createAppServer`, `resolveRootToken`, `JsonDocumentStore`, schema & rule engine types/helpers, JSON Patch, MCP, SSR |
+| `patchwork/client` | `observeDomDocuments`, `createDomSyncClient`, `htmlTemplate`, `registerLucideIcons`, `applyPatchToElement`, pointer helpers |
+| `patchwork/client/members-card` | Registers the `<members-card>` Web Component |
+| `patchwork/mcp` / `patchwork-mcp` | MCP Streamable HTTP handler and stdio bridge binary |
 
 ### Endpoints
 
@@ -193,13 +204,22 @@ data/                         # Your live JSON documents
   checklist.json              # Shared checklist (items keyed by id)
   workspace.json              # Page layout linking cards with doc:// refs
 src/
-  server.ts                   # Thin entrypoint wiring src/app/ into src/core/
-  core/                       # Reusable runtime (zero imports from src/app/, every file <= 400 lines)
+  server.ts                   # Thin entrypoint wiring src/app/ into `patchwork`
+  app/                        # Your domain app
+    index.html                # Minimal page shell
+    styles.css                # Web Awesome base layout
+    client.ts                 # Browser startup (imports `patchwork/client`)
+    views.ts                  # APP_SCHEMAS + derived views (summary, checklist-page)
+    components/               # <hello-greeting>, <summary-bar>, <checklist-card>, <checklist-item>
+  core/                       # Package source (exported as `patchwork`, removed by `bun create`)
+    index.ts                  # Public server/shared package barrel (`patchwork`)
+    mcp-bin.ts                # `patchwork-mcp` CLI entrypoint
     json-patch.ts             # RFC 6902 patch & diff helpers
     access.ts                 # Strict access rules, RolesSource, capability actors
     schema-types.ts           # Declarative schema & rule type definitions
     schema.ts                 # Structural validation, policies, filtered MCP descriptions
     affordances.ts            # Viewer-specific UI affordances (allowedMoves, canRemove, editableFields, canAdd*)
+    rules-checks.ts           # Cross-doc ref, hasRole, and preventRemoveWhen guards
     rules-effects.ts          # Server fills (sequence/secret/actor/copy/product/sum) & cross-doc numeric effects
     rules-eval.ts             # Pre-apply stateful rule engine & row/affordance projection
     store.ts                  # Atomic file store, multi-doc transactions, derived/query/viewer-scoped views
@@ -211,24 +231,19 @@ src/
     rate-limit.ts             # Optional IP failure rate limiter
     auth-routes.ts            # /auth/* HTTP handlers & Origin check
     ssr.ts                    # Light DOM server rendering
-    ws-hub.ts                 # Multiplexed /ws hub, per-socket projections, live role revocation
+    ws-hub.ts                 # Multiplexed /ws hub, per-socket projections, live role & guard resync
     mcp.ts                    # /mcp HTTP endpoint + stdio bridge
     server.ts                 # createAppServer()
     client/
+      index.ts                # Public browser package barrel (`patchwork/client`)
       template.ts             # Reusable <template> helper
       dom-attrs.ts            # Safe attribute & doc:// ref helpers
       dom-patch.ts            # RFC 6902 patch -> Light DOM applier (arrays & keyed maps)
       dom-sync.ts             # Single-socket browser sync, backing-doc patches, ?code= forwarding
       icons.ts                # Offline Lucide icon library for Web Awesome
-      members-card.ts         # <members-card> modal
+      members-card.ts         # <members-card> modal (`patchwork/client/members-card`)
       member-row.ts           # <member-row> slotted item
       agent-row.ts            # <agent-row> slotted item
-  app/                        # Your domain app
-    index.html                # Minimal page shell
-    styles.css                # Web Awesome base layout
-    client.ts                 # Browser startup
-    views.ts                  # APP_SCHEMAS + derived views (summary, checklist-page)
-    components/               # <hello-greeting>, <summary-bar>, <checklist-card>, <checklist-item>
 ```
 
 ## License

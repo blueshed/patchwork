@@ -1,20 +1,34 @@
 {
   "name": "patchwork",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "Framework-free live multiplayer web runtime built with Bun, Light DOM state, RFC 6902 JSON Patch, link auth, and MCP.",
   "license": "MIT",
   "repository": "github:blueshed/patchwork",
-  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/core/index.ts",
+    "./client": "./src/core/client/index.ts",
+    "./client/members-card": "./src/core/client/members-card.ts",
+    "./mcp": "./src/core/mcp.ts"
+  },
+  "bin": {
+    "patchwork-mcp": "./src/core/mcp-bin.ts"
+  },
+  "files": [
+    "src/core",
+    "LICENSE",
+    "readme.md"
+  ],
   "scripts": {
     "dev": "bun --hot src/server.ts",
     "start": "NODE_ENV=production bun src/server.ts",
-    "mcp": "bun src/core/mcp.ts",
+    "mcp": "bun src/core/mcp-bin.ts",
     "typecheck": "bun check",
     "test": "bun test"
   },
   "bun-create": {
-    "preinstall": "bun -e 'import { readdirSync, rmSync } from \"node:fs\"; for (const f of readdirSync(\".\")) if (f === \".env\" || (f.startsWith(\".env.\") && f !== \".env.example\")) rmSync(f, { force: true }); for (const p of [\"data/members.json\", \"data/activity.jsonl\"]) rmSync(p, { force: true });'",
-    "postinstall": "bun -e 'import { basename } from \"node:path\"; const pkg = await Bun.file(\"package.json\").json(); pkg.name = basename(process.cwd()); pkg.version = \"0.1.0\"; delete pkg[\"bun-create\"]; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
+    "preinstall": "bun -e 'import { readdirSync, rmSync } from \"node:fs\"; import { basename } from \"node:path\"; for (const f of readdirSync(\".\")) if (f === \".env\" || (f.startsWith(\".env.\") && f !== \".env.example\")) rmSync(f, { force: true }); for (const p of [\"data/members.json\", \"data/activity.jsonl\", \"src/core\", \"bun.lock\", \"todo.jsonl\", \"changelog.md\"]) rmSync(p, { recursive: true, force: true }); const pkg = await Bun.file(\"package.json\").json(); pkg.name = basename(process.cwd()); pkg.version = \"0.1.0\"; pkg.private = true; delete pkg.exports; delete pkg.bin; delete pkg.files; pkg.scripts.mcp = \"patchwork-mcp\"; pkg.dependencies = { ...pkg.dependencies, patchwork: \"github:blueshed/patchwork\" }; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
+    "postinstall": "bun -e 'const pkg = await Bun.file(\"package.json\").json(); delete pkg[\"bun-create\"]; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
     "start": "bun run dev"
   },
   "dependencies": {

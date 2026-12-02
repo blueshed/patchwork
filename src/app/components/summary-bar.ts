@@ -1,6 +1,6 @@
 import "@awesome.me/webawesome/dist/components/badge/badge.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
-import { htmlTemplate } from "../../core/client/template.ts";
+import { htmlTemplate } from "patchwork/client";
 
 const renderTemplate = htmlTemplate(`
   <style>

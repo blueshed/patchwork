@@ -3,9 +3,17 @@ import type { JsonPatchOperation } from "./json-patch.ts";
 
 export type FieldType = "string" | "number" | "boolean";
 export type PatchOp = JsonPatchOperation["op"];
+export type ScalarValue = string | number | boolean;
+
+export type FieldPredicate =
+  | ScalarValue
+  | ReadonlyArray<ScalarValue>
+  | { not: ScalarValue | ReadonlyArray<ScalarValue> };
+
+export type WhereFilter = Record<string, FieldPredicate>;
 
 export type FieldFill =
-  | { kind: "initial"; value: string | number | boolean }
+  | { kind: "initial"; value: ScalarValue }
   | { kind: "sequence"; start?: number }
   | { kind: "secret" }
   | { kind: "actor" }
@@ -30,8 +38,43 @@ export interface MoveRule {
 
 export interface EditableWhenRule {
   field: string;
-  equals?: string | number | boolean;
-  in?: ReadonlyArray<string | number | boolean>;
+  equals?: ScalarValue;
+  in?: ReadonlyArray<ScalarValue>;
+  message?: string;
+}
+
+export interface FieldRefRule {
+  /** Target document name (e.g. "menu"). */
+  doc: string;
+  /** Target keyed collection name (e.g. "items"). */
+  collection: string;
+  /** Optional predicate the referenced target item must satisfy (e.g. `{ status: "active" }`). */
+  where?: WhereFilter;
+  /** Refusal template when target is missing; supports `{value}`, `{field}`, `{doc}`, `{collection}`. */
+  missingMessage?: string;
+  /** Refusal template when target fails `where`; supports `{value}`, `{field}`, `{id}`, and target scalar fields. */
+  message?: string;
+}
+
+export interface FieldRoleRule {
+  /** Role name the referenced member id must hold in `rolesSource` (e.g. "supplier"). */
+  role: string;
+  /** Refusal template supporting `{value}`, `{name}`, `{role}`, `{field}`. */
+  message?: string;
+}
+
+export interface RemoveGuard {
+  /** Referencing document name (e.g. "orders" or "supplies"). */
+  doc: string;
+  /** Referencing collection name (e.g. "items"). */
+  collection: string;
+  /** Optional nested array field inside each referencing item (e.g. "lines"). */
+  forEach?: string;
+  /** Field on the referencing item (or nested row) holding the key of the item being removed. */
+  keyField: string;
+  /** Optional predicate on the referencing outer item (e.g. `{ status: ["open", "making", "ready"] }`). */
+  where?: WhereFilter;
+  /** Refusal template supporting `{id}`, `{count}`, and scalar fields on the item being removed. */
   message?: string;
 }
 
@@ -67,7 +110,7 @@ export interface FieldSchema {
   integer?: boolean;
   min?: number;
   max?: number;
-  enum?: ReadonlyArray<string | number | boolean>;
+  enum?: ReadonlyArray<ScalarValue>;
   ops?: PatchOp[];
   write?: AccessRule;
   immutable?: boolean | string;
@@ -76,6 +119,10 @@ export interface FieldSchema {
   fillMessage?: string;
   moves?: MoveRule[];
   invalidMoveMessage?: string;
+  /** Requires this string value to exist in another document's keyed collection (and optionally match `where`). */
+  ref?: FieldRefRule;
+  /** Requires this string value to be a member id currently holding the given role in `rolesSource`. */
+  hasRole?: string | FieldRoleRule;
   description?: string;
 }
 
@@ -97,6 +144,8 @@ export interface CollectionSchema {
   allowMove?: boolean;
   add?: AccessRule;
   remove?: AccessRule;
+  /** Refuses removing an item while matching items in another collection still reference it. */
+  preventRemoveWhen?: RemoveGuard[];
   readItem?: AccessRule;
   /** Secret field on keyed items that grants capability ("holder") access to that single item. */
   capabilityField?: string;
@@ -113,7 +162,7 @@ export interface DocumentSchema {
   collections?: Record<string, CollectionSchema>;
   /**
    * Project viewer-specific UI affordances (allowedMoves, canRemove, editableFields, canAdd*)
-   * onto read snapshots. Defaults to true when rules (moves/add/remove/editableWhen/readItem)
+   * onto read snapshots. Defaults to true when rules (moves/add/remove/editableWhen/readItem/preventRemoveWhen)
    * are declared, false otherwise. Set explicitly to force on or off.
    */
   affordances?: boolean;

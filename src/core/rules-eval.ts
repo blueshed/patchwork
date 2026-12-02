@@ -1,7 +1,13 @@
-import { matchesAccessRule, type AccessContext } from "./access.ts";
+import { matchesAccessRule, type AccessContext, type RolesSource } from "./access.ts";
 import { attachDocumentAffordances, matchesEditableWhen, moveMatchesFrom, schemaUsesAffordances } from "./affordances.ts";
 import type { Actor } from "./auth.ts";
 import { applyPatch, isRecord, parsePointer, type JsonPatchOperation } from "./json-patch.ts";
+import {
+  checkRemoveGuards,
+  validateFieldRules,
+  validateItemFieldRules,
+  type FieldCheckContext,
+} from "./rules-checks.ts";
 import { applyItemFills, applyNumericEffects, computeNextSequence } from "./rules-effects.ts";
 import { validateDocumentWithSchema, validateFieldValue, validateItemObject } from "./schema.ts";
 import type { CollectionSchema, DocumentSchema, DocumentSchemas, FieldSchema, PatchOp } from "./schema-types.ts";
@@ -14,6 +20,8 @@ export interface EvaluatePatchInput {
   /** Pass `undefined` in open mode (no auth) to skip access-rule checks. */
   actor?: Actor | null;
   roles?: ReadonlySet<string>;
+  rolesSource?: RolesSource;
+  memberNames?: ReadonlyMap<string, string>;
   schemas?: DocumentSchemas;
 }
 
@@ -69,14 +77,15 @@ function immutableMsg(imm: boolean | string, fallback: string): string {
 /**
  * Evaluates a JSON Patch against cloned document snapshots BEFORE writing anything.
  * Enforces access rules, server fills, state moves + stamps, immutability, editableWhen,
- * nested immutability, and atomic cross-document numeric effects.
+ * cross-doc ref/hasRole checks, remove guards, and atomic cross-document numeric effects.
  */
 export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchResult {
-  const { docName, schema, patch, actor, roles, schemas } = input;
+  const { docName, schema, patch, actor, roles, rolesSource, memberNames, schemas } = input;
   const workDocs: Record<string, unknown> = structuredClone(input.docs);
   const mutatedDocs = new Set<string>([docName]);
   const fields = schema.fields ?? {};
   const collections = schema.collections ?? {};
+  const fieldCheckCtx: FieldCheckContext = { docs: workDocs, rolesSource, memberNames };
 
   for (const op of patch) {
     const rootDoc = workDocs[docName];
@@ -103,7 +112,12 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         }
         assertWrite(field.write ?? schema.write, actor, { doc: docName, roles, item: rootDoc }, op.path);
       }
-      if (op.op === "add" || op.op === "replace" || op.op === "test") validateFieldValue(op.path, field, op.value);
+      if (op.op === "add" || op.op === "replace" || op.op === "test") {
+        validateFieldValue(op.path, field, op.value);
+      }
+      if (op.op === "add" || op.op === "replace") {
+        validateFieldRules(top, field, op.value, fieldCheckCtx);
+      }
       workDocs[docName] = applyPatch(rootDoc, [op]);
       continue;
     }
@@ -131,8 +145,10 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           }
           assertWrite(col.add ?? col.write ?? schema.write, actor, itemCtx, op.path);
           validateItemObject(op.path, col.fields, op.value, col.nested, true);
+          validateItemFieldRules(col, op.value as Record<string, unknown>, fieldCheckCtx);
           const filledItem = applyItemFills(col, existingItems, op.value as Record<string, unknown>, workDocs, actor ?? null);
           validateItemObject(op.path, col.fields, filledItem, col.nested, false);
+          validateItemFieldRules(col, filledItem, fieldCheckCtx);
           workDocs[docName] = applyPatch(rootDoc, [{ op: "add", path: op.path, value: filledItem }]);
           applyNumericEffects(col, { kind: "add" }, filledItem, workDocs, mutatedDocs);
         } else if (op.op === "replace") {
@@ -141,10 +157,12 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           }
           assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
           validateItemObject(op.path, col.fields, op.value, col.nested, false);
+          validateItemFieldRules(col, op.value as Record<string, unknown>, fieldCheckCtx);
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "remove") {
           if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
           assertWrite(col.remove ?? col.write ?? schema.write, actor, itemCtx, op.path);
+          checkRemoveGuards(col, itemKey, existingItem, workDocs);
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "move") {
           if (col.kind !== "array" || col.allowMove === false) {
@@ -176,6 +194,16 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
             throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${fieldName}" cannot be changed`));
           }
           if (op.op !== "test") assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          if ((op.op === "add" || op.op === "replace") && Array.isArray(op.value)) {
+            for (const el of op.value) {
+              if (!isRecord(el)) continue;
+              for (const [nfName, nf] of Object.entries(nestedSchema.fields)) {
+                if ((nf.ref || nf.hasRole) && el[nfName] !== undefined) {
+                  validateFieldRules(nfName, nf, el[nfName], fieldCheckCtx);
+                }
+              }
+            }
+          }
           workDocs[docName] = applyPatch(rootDoc, [op]);
           continue;
         }
@@ -231,7 +259,10 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           throw new Error(field.editableWhen.message ?? `Field "${fieldName}" cannot be edited in the current state`);
         }
         assertWrite(field.write ?? col.write ?? schema.write, actor, itemCtx, op.path);
-        if (op.op === "add" || op.op === "replace") validateFieldValue(op.path, field, op.value);
+        if (op.op === "add" || op.op === "replace") {
+          validateFieldValue(op.path, field, op.value);
+          validateFieldRules(fieldName, field, op.value, fieldCheckCtx);
+        }
         workDocs[docName] = applyPatch(rootDoc, [op]);
         continue;
       }
@@ -275,6 +306,7 @@ export function projectDocumentForActor(
   doc: unknown,
   actor: Actor | null,
   roles?: ReadonlySet<string>,
+  docs?: Record<string, unknown>,
 ): unknown {
   if (!schema || !isRecord(doc)) return doc;
   const filtered: Record<string, unknown> = { ...doc };
@@ -303,5 +335,5 @@ export function projectDocumentForActor(
     }
   }
 
-  return attachDocumentAffordances(docName, schema, filtered, actor, roles);
+  return attachDocumentAffordances(docName, schema, filtered, actor, roles, docs);
 }

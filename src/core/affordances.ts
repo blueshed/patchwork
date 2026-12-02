@@ -1,6 +1,7 @@
 import { matchesAccessRule, type AccessContext } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { isRecord } from "./json-patch.ts";
+import { isItemBlockedFromRemoval } from "./rules-checks.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
@@ -33,7 +34,7 @@ export function schemaUsesAffordances(schema: DocumentSchema): boolean {
   if (schema.affordances === false) return false;
   if (schema.affordances === true) return true;
   for (const col of Object.values(schema.collections ?? {})) {
-    if (col.add || col.remove || col.readItem) return true;
+    if (col.add || col.remove || col.readItem || col.preventRemoveWhen?.length) return true;
     for (const field of Object.values(col.fields)) {
       if (field.moves?.length || field.editableWhen || field.write) return true;
     }
@@ -59,6 +60,7 @@ export function computeItemAffordances(
   item: Record<string, unknown>,
   actor: Actor | null,
   ctx: AccessContext,
+  docs?: Record<string, unknown>,
 ): ItemAffordances {
   const itemCtx: AccessContext = { ...ctx, item };
   const allowedMoves: string[] = [];
@@ -86,7 +88,8 @@ export function computeItemAffordances(
 
   const canRemove =
     col.allowRemove !== false &&
-    matchesAccessRule(col.remove ?? col.write ?? schema.write, actor, itemCtx);
+    matchesAccessRule(col.remove ?? col.write ?? schema.write, actor, itemCtx) &&
+    !isItemBlockedFromRemoval(col, ctx.itemId ?? "", docs);
 
   return { allowedMoves, canRemove, editableFields };
 }
@@ -115,6 +118,7 @@ export function attachDocumentAffordances(
   doc: unknown,
   actor: Actor | null,
   roles?: ReadonlySet<string>,
+  docs?: Record<string, unknown>,
 ): unknown {
   if (!isRecord(doc) || !schemaUsesAffordances(schema)) return doc;
   const out: Record<string, unknown> = { ...doc };
@@ -133,13 +137,16 @@ export function attachDocumentAffordances(
 
     const rawCol = out[colName];
     const emitMoves = colHasMoves(col);
-    const emitRemove = col.remove !== undefined || col.allowRemove === false;
+    const emitRemove =
+      col.remove !== undefined ||
+      col.allowRemove === false ||
+      Boolean(col.preventRemoveWhen?.length);
     const emitEditable = colHasEditableMeta(col) || schema.affordances === true;
     if (!emitMoves && !emitRemove && !emitEditable) continue;
 
     const enrichItem = (itemId: string, item: unknown): unknown => {
       if (!isRecord(item)) return item;
-      const aff = computeItemAffordances(schema, col, item, actor, { ...colCtx, itemId });
+      const aff = computeItemAffordances(schema, col, item, actor, { ...colCtx, itemId }, docs);
       const enriched: Record<string, unknown> = { ...item };
       if (emitMoves && !("allowedMoves" in col.fields)) {
         enriched.allowedMoves = aff.allowedMoves.join(",");

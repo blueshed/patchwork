@@ -1,6 +1,4 @@
-import { isRecord } from "../core/json-patch.ts";
-import type { DocumentSchemas } from "../core/schema.ts";
-import type { ViewDefinition } from "../core/store.ts";
+import { isRecord, type DocumentSchemas, type ViewDefinition } from "patchwork";
 
 export const APP_SCHEMAS: DocumentSchemas = {
   welcome: {

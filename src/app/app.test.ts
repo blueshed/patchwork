@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createAppServer } from "../core/server.ts";
+import { join, resolve } from "node:path";
+import { createAppServer } from "patchwork";
+import { htmlTemplate, observeDomDocuments, registerLucideIcons } from "patchwork/client";
 import indexHtml from "./index.html";
 import { APP_SCHEMAS, APP_VIEWS } from "./views.ts";
 
@@ -292,5 +293,51 @@ describe("Patchwork end-to-end stories", () => {
       ((await actRes.json()) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text,
     ) as { entries: Array<{ doc: string; summary: string }> };
     expect(actJson.entries.some((e) => e.doc === "welcome" && e.summary.includes("patched welcome"))).toBe(true);
+  });
+
+  test("Story: patchwork package exports and bun-create scaffold an app with no src/core folder", () => {
+    expect(typeof createAppServer).toBe("function");
+    expect(typeof htmlTemplate).toBe("function");
+    expect(typeof observeDomDocuments).toBe("function");
+    expect(typeof registerLucideIcons).toBe("function");
+
+    const repoRoot = resolve(import.meta.dir, "../..");
+    const scaffold = mkdtempSync(join(tmpdir(), "patchwork-scaffold-"));
+    cleanups.push(() => rmSync(scaffold, { recursive: true, force: true }));
+
+    for (const name of ["src", "data", "package.json", "tsconfig.json", ".env.example", "todo.jsonl", "changelog.md"]) {
+      cpSync(join(repoRoot, name), join(scaffold, name), { recursive: true });
+    }
+    writeFileSync(join(scaffold, ".env.local"), "ROOT_TOKEN=secret\n");
+
+    const pkgBefore = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
+      "bun-create": { preinstall: string; postinstall: string };
+    };
+    const pre = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].preinstall], { cwd: scaffold });
+    expect(pre.exitCode).toBe(0);
+    expect(existsSync(join(scaffold, "src/core"))).toBe(false);
+    expect(existsSync(join(scaffold, ".env.local"))).toBe(false);
+    expect(existsSync(join(scaffold, ".env.example"))).toBe(true);
+    expect(existsSync(join(scaffold, "todo.jsonl"))).toBe(false);
+    expect(existsSync(join(scaffold, "changelog.md"))).toBe(false);
+    expect(existsSync(join(scaffold, "src/app/views.ts"))).toBe(true);
+
+    const post = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].postinstall], { cwd: scaffold });
+    expect(post.exitCode).toBe(0);
+
+    const pkgAfter = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
+      private?: boolean;
+      exports?: unknown;
+      bin?: unknown;
+      "bun-create"?: unknown;
+      scripts: { mcp: string };
+      dependencies: Record<string, string>;
+    };
+    expect(pkgAfter.private).toBe(true);
+    expect(pkgAfter.exports).toBeUndefined();
+    expect(pkgAfter.bin).toBeUndefined();
+    expect(pkgAfter["bun-create"]).toBeUndefined();
+    expect(pkgAfter.scripts.mcp).toBe("patchwork-mcp");
+    expect(pkgAfter.dependencies.patchwork).toBe("github:blueshed/patchwork");
   });
 });

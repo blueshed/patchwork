@@ -4,9 +4,9 @@ import {
   createAppServer,
   resolveRootToken,
   type AppServerOptions,
-} from "./core/server.ts";
+} from "patchwork";
 
-export type { ActivityEntry } from "./core/server.ts";
+export type { ActivityEntry } from "patchwork";
 export type ServerOptions = Omit<AppServerOptions, "html">;
 
 export function createServer(options: ServerOptions = {}) {

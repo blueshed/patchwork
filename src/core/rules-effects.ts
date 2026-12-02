@@ -1,3 +1,4 @@
+import type { RolesSource } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { generateToken } from "./crypto.ts";
 import { isRecord } from "./json-patch.ts";
@@ -19,20 +20,28 @@ function matchesStatus(expected: string | string[] | undefined, actual: string):
 }
 
 /** Collects every document name needed for a deadlock-free transaction on `docName`. */
-export function collectRuleDocs(docName: string, schema: DocumentSchema | undefined): string[] {
+export function collectRuleDocs(
+  docName: string,
+  schema: DocumentSchema | undefined,
+  rolesSource?: RolesSource,
+): string[] {
   const names = new Set<string>([docName]);
-  if (!schema?.collections) return [docName];
+  if (!schema) return [docName];
 
   const scanFields = (fields: Record<string, FieldSchema>) => {
     for (const field of Object.values(fields)) {
       if (field.fill?.kind === "copy") names.add(field.fill.fromDoc);
+      if (field.ref) names.add(field.ref.doc);
+      if (field.hasRole && rolesSource) names.add(rolesSource.doc);
     }
   };
 
-  for (const col of Object.values(schema.collections)) {
+  if (schema.fields) scanFields(schema.fields);
+  for (const col of Object.values(schema.collections ?? {})) {
     scanFields(col.fields);
     for (const nested of Object.values(col.nested ?? {})) scanFields(nested.fields);
     for (const effect of col.effects ?? []) names.add(effect.targetDoc);
+    for (const guard of col.preventRemoveWhen ?? []) names.add(guard.doc);
   }
 
   return [...names].sort();

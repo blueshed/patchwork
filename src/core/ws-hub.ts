@@ -300,6 +300,16 @@ export function createWsHub(options: WsHubOptions) {
         publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, patch }));
       }
 
+      for (const depDoc of access.getGuardDependentDocs(doc)) {
+        if (depDoc === doc || !access.needsPerSocketProjection(depDoc)) continue;
+        const depRev = store.getRevision(depDoc);
+        for (const ws of [...activeSockets]) {
+          for (const [target, entry] of [...ws.data.projectedDocs]) {
+            if (entry.baseName === depDoc) void syncProjectedEntry(ws, target, entry, depRev);
+          }
+        }
+      }
+
       if (access.rolesSource && doc === access.rolesSource.doc) {
         void revalidateSubscriptionsOnRoleChange();
       }

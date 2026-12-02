@@ -11,8 +11,23 @@ import type {
 import type { DocumentValidator } from "./store.ts";
 
 export type {
-  CollectionSchema, DocumentSchema, DocumentSchemas, EditableWhenRule,
-  FieldFill, FieldSchema, FieldType, MoveRule, NestedCollectionSchema, NumericEffect, PatchOp,
+  CollectionSchema,
+  DocumentSchema,
+  DocumentSchemas,
+  EditableWhenRule,
+  FieldFill,
+  FieldPredicate,
+  FieldRefRule,
+  FieldRoleRule,
+  FieldSchema,
+  FieldType,
+  MoveRule,
+  NestedCollectionSchema,
+  NumericEffect,
+  PatchOp,
+  RemoveGuard,
+  ScalarValue,
+  WhereFilter,
 } from "./schema-types.ts";
 
 function checkWriteRule(
@@ -137,16 +152,35 @@ export function validatorFromSchema(docName: string, schema: DocumentSchema): Do
   return (value) => validateDocumentWithSchema(docName, schema, value);
 }
 
+function fieldHasStatefulRule(field: FieldSchema): boolean {
+  return Boolean(
+    field.immutable ||
+      field.editableWhen ||
+      field.fill ||
+      field.moves?.length ||
+      field.ref ||
+      field.hasRole,
+  );
+}
+
 export function hasStatefulRules(schema: DocumentSchema): boolean {
   for (const field of Object.values(schema.fields ?? {})) {
-    if (field.immutable || field.editableWhen || field.fill || field.moves?.length) return true;
+    if (fieldHasStatefulRule(field)) return true;
   }
   for (const col of Object.values(schema.collections ?? {})) {
-    if (col.add || col.remove || col.readItem || col.capabilityField || col.effects?.length || col.nested) {
+    if (
+      col.add ||
+      col.remove ||
+      col.readItem ||
+      col.capabilityField ||
+      col.effects?.length ||
+      col.preventRemoveWhen?.length ||
+      col.nested
+    ) {
       return true;
     }
     for (const field of Object.values(col.fields)) {
-      if (field.immutable || field.editableWhen || field.fill || field.moves?.length) return true;
+      if (fieldHasStatefulRule(field)) return true;
     }
   }
   return false;

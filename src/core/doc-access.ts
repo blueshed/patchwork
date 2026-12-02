@@ -18,6 +18,7 @@ import {
   type PresenceSnapshot,
 } from "./auth.ts";
 import { isRecord, type JsonPatchOperation } from "./json-patch.ts";
+import { collectGuardDocs } from "./rules-checks.ts";
 import { collectRuleDocs } from "./rules-effects.ts";
 import {
   evaluateSchemaPatch,
@@ -27,6 +28,7 @@ import {
 import {
   hasStatefulRules,
   validatePatchWithSchema,
+  type DocumentSchema,
   type DocumentSchemas,
 } from "./schema.ts";
 import {
@@ -55,6 +57,15 @@ export function extractCapabilityCode(req: Request): string | null {
   return query && query.trim() ? query.trim() : null;
 }
 
+function buildMemberNames(membersDoc: MembersDocument | null): Map<string, string> | undefined {
+  if (!membersDoc) return undefined;
+  const map = new Map<string, string>();
+  for (const m of membersDoc.members) {
+    if (m.name?.trim()) map.set(m.id, m.name.trim());
+  }
+  return map;
+}
+
 export function createDocAccess(options: DocAccessOptions) {
   const {
     store,
@@ -69,12 +80,42 @@ export function createDocAccess(options: DocAccessOptions) {
   } = options;
 
   const capabilityDocNames: string[] = [];
+  const guardDependents = new Map<string, Set<string>>();
   if (schemas) {
     for (const [docName, schema] of Object.entries(schemas)) {
       if (Object.values(schema.collections ?? {}).some((c) => Boolean(c.capabilityField))) {
         capabilityDocNames.push(docName);
       }
+      for (const guardDoc of collectGuardDocs(schema)) {
+        let deps = guardDependents.get(guardDoc);
+        if (!deps) {
+          deps = new Set();
+          guardDependents.set(guardDoc, deps);
+        }
+        deps.add(docName);
+      }
     }
+  }
+
+  async function readGuardDocs(
+    schema: DocumentSchema | undefined,
+  ): Promise<Record<string, unknown> | undefined> {
+    const names = collectGuardDocs(schema);
+    if (names.length === 0) return undefined;
+    const docs: Record<string, unknown> = {};
+    for (const name of names) {
+      try {
+        docs[name] = await store.get(name);
+      } catch {
+        // Ignore guard doc not yet created
+      }
+    }
+    return docs;
+  }
+
+  function getGuardDependentDocs(changedDoc: string): string[] {
+    const deps = guardDependents.get(changedDoc);
+    return deps ? [...deps] : [];
   }
 
   async function resolveCapability(code: string | null): Promise<Actor | null> {
@@ -209,7 +250,8 @@ export function createDocAccess(options: DocAccessOptions) {
     const raw = await store.get(target, { actor, roles });
     const schema = schemas?.[base];
     if (schema && (rootToken || isCapabilityActor(actor))) {
-      return projectDocumentForActor(base, schema, raw, actor, roles);
+      const guardDocs = await readGuardDocs(schema);
+      return projectDocumentForActor(base, schema, raw, actor, roles, guardDocs);
     }
     return raw;
   }
@@ -252,10 +294,17 @@ export function createDocAccess(options: DocAccessOptions) {
     const schema = schemas?.[doc];
     let updated: unknown;
     if (schema && hasStatefulRules(schema)) {
-      const txDocs = collectRuleDocs(doc, schema);
+      const txDocs = collectRuleDocs(doc, schema, rolesSource);
+      const memberNames = buildMemberNames(membersDoc);
       updated = await store.transaction(txDocs, async (tx) => {
         const snapshot: Record<string, unknown> = {};
-        for (const name of txDocs) snapshot[name] = await tx.get(name);
+        for (const name of txDocs) {
+          try {
+            snapshot[name] = await tx.get(name);
+          } catch {
+            if (name === doc) throw new Error(`Document "${doc}" not found`);
+          }
+        }
         const { updatedDocs } = evaluateSchemaPatch({
           docName: doc,
           schema,
@@ -263,6 +312,8 @@ export function createDocAccess(options: DocAccessOptions) {
           docs: snapshot,
           actor: enforceAuth ? actor : undefined,
           roles,
+          rolesSource,
+          memberNames,
           schemas,
         });
         for (const [name, nextVal] of Object.entries(updatedDocs)) {
@@ -290,9 +341,11 @@ export function createDocAccess(options: DocAccessOptions) {
       `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`,
     );
 
-    return schema && enforceAuth
-      ? projectDocumentForActor(doc, schema, updated, actor, roles)
-      : updated;
+    if (schema && enforceAuth) {
+      const guardDocs = await readGuardDocs(schema);
+      return projectDocumentForActor(doc, schema, updated, actor, roles, guardDocs);
+    }
+    return updated;
   }
 
   /** Strips unreadable `doc://` cards from a workspace document before SSR delivery. */
@@ -329,6 +382,7 @@ export function createDocAccess(options: DocAccessOptions) {
     assertCanRead,
     listReadableDocs,
     needsPerSocketProjection,
+    getGuardDependentDocs,
     readDocument,
     createDocument,
     patchDocument,

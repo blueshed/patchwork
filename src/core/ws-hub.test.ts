@@ -360,4 +360,174 @@ describe("WebSocket hub and dom-sync client", () => {
     await Bun.sleep(80);
     expect(annViewEl.getAttribute("status")).toBe("cancelled");
   });
+
+  test("Story: live WS canRemove affordances track preventRemoveWhen and hasRole resolves member names from members.json", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "patchwork-ws-guards-"));
+    const rootToken = "guard-root-secret";
+    writeFileSync(join(dir, "workspace.json"), JSON.stringify({ cards: [] }));
+    writeFileSync(join(dir, "staff.json"), JSON.stringify({ jobs: {} }));
+    writeFileSync(join(dir, "menu.json"), JSON.stringify({ items: { cro: { name: "Croissant", stock: 3 } } }));
+    writeFileSync(join(dir, "orders.json"), JSON.stringify({ items: {} }));
+    writeFileSync(join(dir, "supplies.json"), JSON.stringify({ items: {} }));
+
+    const schemas: DocumentSchemas = {
+      staff: {
+        read: "all",
+        write: "bdfl",
+        collections: {
+          jobs: {
+            kind: "keyed",
+            fields: { memberId: { type: "string", required: true }, roles: { type: "string", required: true } },
+          },
+        },
+      },
+      menu: {
+        read: "public",
+        write: "bdfl",
+        collections: {
+          items: {
+            kind: "keyed",
+            preventRemoveWhen: [
+              {
+                doc: "orders",
+                collection: "items",
+                keyField: "itemId",
+                where: { status: "placed" },
+                message: 'Cannot remove "{name}" while {count} open order(s) use it',
+              },
+            ],
+            fields: {
+              name: { type: "string", required: true },
+              stock: { type: "number", required: true, integer: true, min: 0 },
+            },
+          },
+        },
+      },
+      orders: {
+        read: "all",
+        write: "all",
+        collections: {
+          items: {
+            kind: "keyed",
+            fields: {
+              itemId: { type: "string", required: true, ref: { doc: "menu", collection: "items" } },
+              status: {
+                type: "string",
+                required: true,
+                enum: ["placed", "cancelled"],
+                fill: { kind: "initial", value: "placed" },
+                moves: [{ from: "placed", to: "cancelled", by: "all" }],
+              },
+            },
+          },
+        },
+      },
+      supplies: {
+        read: "all",
+        write: "all",
+        collections: {
+          items: {
+            kind: "keyed",
+            fields: {
+              itemId: { type: "string", required: true, ref: { doc: "menu", collection: "items" } },
+              supplier: { type: "string", required: true, hasRole: "supplier" },
+            },
+          },
+        },
+      },
+    };
+
+    const server = createAppServer({
+      html: indexHtml,
+      port: 0,
+      development: false,
+      dataDir: dir,
+      rootToken,
+      rolesSource: { doc: "staff", collection: "jobs", memberField: "memberId", rolesField: "roles" },
+      schemas,
+    });
+    cleanups.push(() => {
+      void server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const invite = async (name: string) => {
+      const res = await fetch(new URL("/auth/action", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+        body: JSON.stringify({ kind: "invite", name }),
+      });
+      return (await res.json()) as { id: string; link: string };
+    };
+
+    const nora = await invite("Nora");
+    const nick = await invite("Nick");
+
+    const callPatch = async (doc: string, patch: unknown[]) => {
+      const res = await fetch(new URL("/mcp", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "patch_document", arguments: { doc, patch } },
+        }),
+      });
+      return (await res.json()) as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+    };
+
+    await callPatch("staff", [
+      { op: "add", path: "/jobs/nick", value: { memberId: nick.id, roles: "supplier" } },
+    ]);
+
+    // hasRole resolves "Nora" from members.json even though Nora has no row in staff.json
+    const badSupply = await callPatch("supplies", [
+      { op: "add", path: "/items/s1", value: { itemId: "cro", supplier: nora.id } },
+    ]);
+    expect(badSupply.result?.isError).toBe(true);
+    expect(badSupply.result?.content[0]?.text).toContain("Nora isn't a supplier");
+
+    const goodSupply = await callPatch("supplies", [
+      { op: "add", path: "/items/s1", value: { itemId: "cro", supplier: nick.id } },
+    ]);
+    expect(goodSupply.result?.isError).toBeFalsy();
+
+    // BDFL subscribes to menu over /ws and watches canRemove flip live as orders open and cancel
+    const wsUrl = server.url.toString().replace(/^http/, "ws") + "ws";
+    const msgs: Array<Record<string, unknown>> = [];
+    const BunWs = WebSocket as unknown as new (u: string, o: { headers: Record<string, string> }) => WebSocket;
+    const ws = new BunWs(wsUrl, {
+      headers: { authorization: `Bearer ${rootToken}`, origin: server.url.origin },
+    });
+    cleanups.push(() => ws.close());
+
+    await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
+    ws.onmessage = (e) => msgs.push(JSON.parse(String(e.data)) as Record<string, unknown>);
+    ws.send(JSON.stringify({ type: "subscribe", doc: "menu" }));
+    await Bun.sleep(60);
+
+    const initMenu = msgs.find((m) => m.type === "patch" && m.doc === "menu") as {
+      patch: Array<{ value: { items: { cro: { canRemove: boolean } } } }>;
+    };
+    expect(initMenu.patch[0]!.value.items.cro.canRemove).toBe(true);
+
+    // Place an open order -> menu subscriber gets live patch canRemove: false
+    msgs.length = 0;
+    await callPatch("orders", [{ op: "add", path: "/items/o1", value: { itemId: "cro" } }]);
+    await Bun.sleep(60);
+    const blockedUpdate = msgs.find((m) => m.type === "patch" && m.doc === "menu") as {
+      patch: Array<{ op: string; path: string; value?: unknown }>;
+    };
+    expect(blockedUpdate?.patch).toContainEqual({ op: "replace", path: "/items/cro/canRemove", value: false });
+
+    // Cancel the order -> menu subscriber gets live patch canRemove: true
+    msgs.length = 0;
+    await callPatch("orders", [{ op: "replace", path: "/items/o1/status", value: "cancelled" }]);
+    await Bun.sleep(60);
+    const unblockedUpdate = msgs.find((m) => m.type === "patch" && m.doc === "menu") as {
+      patch: Array<{ op: string; path: string; value?: unknown }>;
+    };
+    expect(unblockedUpdate?.patch).toContainEqual({ op: "replace", path: "/items/cro/canRemove", value: true });
+  });
 });

@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.0] - 2026-12-02
+
+### Added
+- **Cross-document remove guards & field references (`src/core/rules-checks.ts`, `src/core/schema-types.ts`, `src/core/rules-eval.ts`, `src/core/affordances.ts`, `src/core/ws-hub.ts`):** Added `preventRemoveWhen` on `CollectionSchema` (blocking item deletion while matching items or nested rows in another document still reference it, with plain-English refusal templates and live `canRemove` WebSocket affordance re-sync) and `ref` on `FieldSchema` (validating target existence plus optional `where` predicates, including `{ not: ... }`, so retired items block new references without breaking existing ones).
+- **Declarative member role validation (`hasRole` in `src/core/rules-checks.ts`, `src/core/access.ts`, `src/core/doc-access.ts`):** Added `hasRole` on `FieldSchema` checked live against `rolesSource` inside the atomic transaction, resolving human-friendly member names from `members.json` or the roles document (e.g. `"Nora isn't a supplier"`).
+- **Importable `patchwork` package (`package.json`, `src/core/index.ts`, `src/core/client/index.ts`, `src/core/mcp-bin.ts`):** Exported `patchwork`, `patchwork/client`, `patchwork/client/members-card`, `patchwork/mcp`, and the `patchwork-mcp` binary. Switched `src/server.ts` and `src/app/*` to import from `patchwork` / `patchwork/client`, resolved default `dataDir` from `process.cwd()/data`, and updated `bun-create` so new apps remove `src/core/` and depend directly on `github:blueshed/patchwork`.
+
 ## [0.13.1] - 2026-12-02
 
 ### Fixed

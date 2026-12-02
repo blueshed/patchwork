@@ -52,8 +52,6 @@ export interface AppServerOptions {
   maxAuthFailuresPerMinute?: number;
 }
 
-const DEFAULT_DATA_DIR = resolve(import.meta.dir, "../../data");
-
 export function resolveRootToken(
   options: Pick<AppServerOptions, "rootToken"> = {},
 ): string | null {
@@ -76,15 +74,16 @@ function seedMissingDocuments(seedDir: string, targetDir: string): void {
 
 export function createAppServer(options: AppServerOptions) {
   const development = options.development ?? process.env.NODE_ENV !== "production";
+  const defaultDataDir = resolve(process.cwd(), "data");
   const explicitDataDir = options.dataDir !== undefined;
   const dataDir =
     options.dataDir ??
-    (process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : DEFAULT_DATA_DIR);
+    (process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : defaultDataDir);
   const seedDir =
     options.seedDir !== undefined
       ? options.seedDir
-      : !explicitDataDir && dataDir !== DEFAULT_DATA_DIR
-        ? DEFAULT_DATA_DIR
+      : !explicitDataDir && dataDir !== defaultDataDir
+        ? defaultDataDir
         : null;
   if (seedDir && resolve(seedDir) !== resolve(dataDir)) {
     seedMissingDocuments(seedDir, dataDir);

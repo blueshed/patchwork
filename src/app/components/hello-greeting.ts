@@ -1,8 +1,7 @@
 import "@awesome.me/webawesome/dist/components/badge/badge.js";
 import "@awesome.me/webawesome/dist/components/button/button.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
-import type { AppToastDetail, DocPatchEventDetail } from "../../core/client/dom-sync.ts";
-import { htmlTemplate } from "../../core/client/template.ts";
+import { htmlTemplate, type AppToastDetail, type DocPatchEventDetail } from "patchwork/client";
 
 const renderTemplate = htmlTemplate(`
   <style>

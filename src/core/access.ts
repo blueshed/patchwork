@@ -109,30 +109,39 @@ export function matchesAccessRule(
   return false;
 }
 
-/** Reads the live set of role names held by an actor from a roles document. */
-export function resolveActorRoles(
-  actor: Actor | null,
+function getRoleSourceEntries(
+  rolesDoc: unknown,
+  source: RolesSource | undefined,
+): Array<[string, Record<string, unknown>]> {
+  if (!source || !isRecord(rolesDoc)) return [];
+  const colVal = rolesDoc[source.collection];
+  if (Array.isArray(colVal)) {
+    return colVal.filter(isRecord).map((v, i) => [String(i), v]);
+  }
+  if (isRecord(colVal)) {
+    return Object.entries(colVal).filter((e): e is [string, Record<string, unknown>] =>
+      isRecord(e[1]),
+    );
+  }
+  return [];
+}
+
+/** Reads the live set of role names held by a member id from a roles document. */
+export function resolveMemberRoles(
+  memberId: string,
   rolesDoc: unknown,
   source: RolesSource | undefined,
 ): Set<string> {
   const roles = new Set<string>();
-  if (!actor || isCapabilityActor(actor) || !source || !isRecord(rolesDoc)) {
-    return roles;
-  }
-  const colVal = rolesDoc[source.collection];
-  const entries: Array<[string, Record<string, unknown>]> = Array.isArray(colVal)
-    ? colVal.filter(isRecord).map((v, i) => [String(i), v])
-    : isRecord(colVal)
-      ? Object.entries(colVal).filter((e): e is [string, Record<string, unknown>] => isRecord(e[1]))
-      : [];
+  if (!memberId || !source) return roles;
 
   const memberField = source.memberField ?? "memberId";
   const roleField = source.roleField ?? "role";
   const rolesField = source.rolesField ?? "roles";
 
-  for (const [key, rec] of entries) {
+  for (const [key, rec] of getRoleSourceEntries(rolesDoc, source)) {
     const owner = typeof rec[memberField] === "string" ? rec[memberField] : key;
-    if (owner !== actor.memberId) continue;
+    if (owner !== memberId) continue;
 
     const single = rec[roleField];
     if (typeof single === "string" && single.trim()) {
@@ -150,6 +159,35 @@ export function resolveActorRoles(
     }
   }
   return roles;
+}
+
+/** Looks up a human-friendly display name for a member id in a roles document, if present. */
+export function resolveMemberNameFromRolesDoc(
+  memberId: string,
+  rolesDoc: unknown,
+  source: RolesSource | undefined,
+): string | null {
+  if (!memberId || !source) return null;
+  const memberField = source.memberField ?? "memberId";
+  for (const [key, rec] of getRoleSourceEntries(rolesDoc, source)) {
+    const owner = typeof rec[memberField] === "string" ? rec[memberField] : key;
+    if (owner !== memberId) continue;
+    for (const nameKey of ["name", "label", "title"]) {
+      const val = rec[nameKey];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+  }
+  return null;
+}
+
+/** Reads the live set of role names held by an actor from a roles document. */
+export function resolveActorRoles(
+  actor: Actor | null,
+  rolesDoc: unknown,
+  source: RolesSource | undefined,
+): Set<string> {
+  if (!actor || isCapabilityActor(actor)) return new Set();
+  return resolveMemberRoles(actor.memberId, rolesDoc, source);
 }
 
 /** Resolves a secret capability code to a single item across schema-declared capability collections. */

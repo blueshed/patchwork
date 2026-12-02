@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { RolesSource } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { hashToken } from "./crypto.ts";
 import { collectRuleDocs } from "./rules-effects.ts";
@@ -9,6 +10,8 @@ const peter: Actor = { memberId: "peter", isBdfl: true, isAgent: false, tokenHas
 const nora: Actor = { memberId: "nora", isBdfl: false, isAgent: false, tokenHash: hashToken("nora") };
 const nick: Actor = { memberId: "nick", isBdfl: false, isAgent: false, tokenHash: hashToken("nick") };
 
+const CAFE_ROLES: RolesSource = { doc: "staff", collection: "members", rolesField: "jobs" };
+
 const CAFE_SCHEMAS: DocumentSchemas = {
   menu: {
     read: "public",
@@ -16,10 +19,35 @@ const CAFE_SCHEMAS: DocumentSchemas = {
       items: {
         kind: "keyed",
         write: { role: "manager" },
+        preventRemoveWhen: [
+          {
+            doc: "orders",
+            collection: "items",
+            forEach: "lines",
+            keyField: "itemId",
+            where: { status: ["placed", "being-made", "ready"] },
+            message: 'Cannot remove "{name}" while {count} open order(s) use it',
+          },
+          {
+            doc: "supplies",
+            collection: "items",
+            keyField: "itemId",
+            where: { status: "ordered" },
+            message: 'Cannot remove "{name}" while {count} undelivered supply order(s) use it',
+          },
+        ],
         fields: {
           name: { type: "string", required: true, nonEmpty: true },
           price: { type: "number", required: true, min: 0 },
           stock: { type: "number", required: true, integer: true, min: 0 },
+          status: {
+            type: "string",
+            enum: ["active", "retired"],
+            moves: [
+              { from: "active", to: "retired", by: { role: "manager" } },
+              { from: "retired", to: "active", by: { role: "manager" } },
+            ],
+          },
         },
       },
     },
@@ -65,7 +93,18 @@ const CAFE_SCHEMAS: DocumentSchemas = {
             minItems: 1,
             immutable: "an order's lines are set when it's placed",
             fields: {
-              itemId: { type: "string", required: true, nonEmpty: true },
+              itemId: {
+                type: "string",
+                required: true,
+                nonEmpty: true,
+                ref: {
+                  doc: "menu",
+                  collection: "items",
+                  where: { status: { not: "retired" } },
+                  missingMessage: 'Unknown item "{value}"',
+                  message: '"{name}" is no longer on the menu',
+                },
+              },
               qty: { type: "number", required: true, integer: true, min: 1 },
               unitPrice: {
                 type: "number",
@@ -115,10 +154,20 @@ const CAFE_SCHEMAS: DocumentSchemas = {
         add: { role: "buyer" },
         readItem: { any: [{ party: "buyer" }, { party: "supplier" }] },
         fields: {
-          itemId: { type: "string", required: true, immutable: true },
+          itemId: {
+            type: "string",
+            required: true,
+            immutable: true,
+            ref: { doc: "menu", collection: "items", missingMessage: 'Unknown item "{value}"' },
+          },
           qty: { type: "number", required: true, integer: true, min: 1, immutable: true },
           buyer: { type: "string", required: true, fill: { kind: "actor" } },
-          supplier: { type: "string", required: true, immutable: true },
+          supplier: {
+            type: "string",
+            required: true,
+            immutable: true,
+            hasRole: { role: "supplier", message: "{name} isn't a supplier" },
+          },
           terms: {
             type: "string",
             required: true,
@@ -167,10 +216,17 @@ const CAFE_SCHEMAS: DocumentSchemas = {
 
 function makeSeedDocs() {
   return {
+    staff: {
+      members: {
+        peter: { name: "Peter", jobs: ["manager", "buyer"] },
+        nora: { name: "Nora", jobs: ["till"] },
+        nick: { name: "Nick", jobs: ["supplier"] },
+      },
+    },
     menu: {
       items: {
-        esp: { name: "Espresso", price: 3.5, stock: 3 },
-        cro: { name: "Croissant", price: 4, stock: 2 },
+        esp: { name: "Espresso", price: 3.5, stock: 3, status: "active" },
+        cro: { name: "Croissant", price: 4, stock: 2, status: "active" },
       },
     },
     orders: { items: {} },
@@ -181,6 +237,12 @@ function makeSeedDocs() {
 describe("Pre-apply stateful rule engine and projected affordances", () => {
   test("fills sequence, secret, actor, copied prices, products, sums, and takes stock atomically", () => {
     expect(collectRuleDocs("orders", CAFE_SCHEMAS.orders)).toEqual(["menu", "orders"]);
+    expect(collectRuleDocs("menu", CAFE_SCHEMAS.menu)).toEqual(["menu", "orders", "supplies"]);
+    expect(collectRuleDocs("supplies", CAFE_SCHEMAS.supplies, CAFE_ROLES)).toEqual([
+      "menu",
+      "staff",
+      "supplies",
+    ]);
     const docs = makeSeedDocs();
 
     // Refuses caller-supplied server-filled field
@@ -326,6 +388,7 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
       docs,
       actor: peter,
       roles: new Set(["manager", "buyer"]),
+      rolesSource: CAFE_ROLES,
       patch: [
         { op: "add", path: "/items/s1", value: { itemId: "cro", qty: 20, supplier: "nick", terms: "Net 14" } },
       ],
@@ -340,6 +403,7 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
         docs: { ...docs, ...placed.updatedDocs },
         actor: peter,
         roles: new Set(["manager", "buyer"]),
+        rolesSource: CAFE_ROLES,
         patch: [{ op: "replace", path: "/items/s1/terms", value: "Free" }],
       }),
     ).toThrow(/Write access denied/);
@@ -352,6 +416,7 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
         docs: { ...docs, ...placed.updatedDocs },
         actor: peter,
         roles: new Set(["manager", "buyer"]),
+        rolesSource: CAFE_ROLES,
         patch: [{ op: "replace", path: "/items/s1/status", value: "delivered" }],
       }),
     ).toThrow(/Write access denied/);
@@ -364,6 +429,7 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
       docs: { ...docs, ...placed.updatedDocs },
       actor: nick,
       roles: new Set(["supplier"]),
+      rolesSource: CAFE_ROLES,
       patch: [{ op: "replace", path: "/items/s1/terms", value: "Net 30" }],
     });
     const delivered = evaluateSchemaPatch({
@@ -373,6 +439,7 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
       docs: { ...docs, ...termsUpdated.updatedDocs },
       actor: nick,
       roles: new Set(["supplier"]),
+      rolesSource: CAFE_ROLES,
       patch: [{ op: "replace", path: "/items/s1/status", value: "delivered" }],
     });
     expect((delivered.updatedDocs.menu as { items: Record<string, { stock: number }> }).items.cro!.stock).toBe(22);
@@ -383,15 +450,16 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
         docName: "supplies",
         schema: CAFE_SCHEMAS.supplies!,
         schemas: CAFE_SCHEMAS,
-        docs: delivered.updatedDocs,
+        docs: { ...docs, ...delivered.updatedDocs },
         actor: nick,
         roles: new Set(["supplier"]),
+        rolesSource: CAFE_ROLES,
         patch: [{ op: "replace", path: "/items/s1/terms", value: "Net 7" }],
       }),
     ).toThrow("terms are locked once delivered");
 
     // Kitchen sells 3 croissants (22 -> 19); Nick tries to undo delivery of 20 -> refused!
-    const afterSales = structuredClone(delivered.updatedDocs);
+    const afterSales = structuredClone({ ...docs, ...delivered.updatedDocs });
     (afterSales.menu as { items: Record<string, { stock: number }> }).items.cro!.stock = 19;
     expect(() =>
       evaluateSchemaPatch({
@@ -401,9 +469,229 @@ describe("Pre-apply stateful rule engine and projected affordances", () => {
         docs: afterSales,
         actor: nick,
         roles: new Set(["supplier"]),
+        rolesSource: CAFE_ROLES,
         patch: [{ op: "replace", path: "/items/s1/status", value: "ordered" }],
       }),
     ).toThrow("The kitchen has 19 of Croissant: not enough to take 20.");
+  });
+
+  test("Story: removing a menu item is refused while open orders or undelivered supplies use it, and stock is never stranded", () => {
+    let docs: Record<string, unknown> = makeSeedDocs();
+
+    // 1. Nora places Ann's order for 1 croissant (stock 2 -> 1)
+    const placed = evaluateSchemaPatch({
+      docName: "orders",
+      schema: CAFE_SCHEMAS.orders!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: nora,
+      roles: new Set(["till"]),
+      patch: [{ op: "add", path: "/items/a", value: { customer: "Ann", lines: [{ itemId: "cro", qty: 1 }] } }],
+    });
+    docs = { ...docs, ...placed.updatedDocs };
+
+    // Affordance immediately marks croissant canRemove=false for Peter, while espresso is canRemove=true
+    const menuView = projectDocumentForActor(
+      "menu",
+      CAFE_SCHEMAS.menu,
+      docs.menu,
+      peter,
+      new Set(["manager"]),
+      docs,
+    ) as { items: Record<string, { canRemove: boolean }> };
+    expect(menuView.items.cro!.canRemove).toBe(false);
+    expect(menuView.items.esp!.canRemove).toBe(true);
+
+    // 2. Peter tries to remove croissants from menu -> refused in plain words
+    expect(() =>
+      evaluateSchemaPatch({
+        docName: "menu",
+        schema: CAFE_SCHEMAS.menu!,
+        schemas: CAFE_SCHEMAS,
+        docs,
+        actor: peter,
+        roles: new Set(["manager"]),
+        patch: [{ op: "remove", path: "/items/cro" }],
+      }),
+    ).toThrow('Cannot remove "Croissant" while 1 open order(s) use it');
+
+    // 3. Nora cancels Ann's order -> stock cleanly returns 1 -> 2
+    const cancelled = evaluateSchemaPatch({
+      docName: "orders",
+      schema: CAFE_SCHEMAS.orders!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: nora,
+      roles: new Set(["till"]),
+      patch: [{ op: "replace", path: "/items/a/status", value: "cancelled" }],
+    });
+    docs = { ...docs, ...cancelled.updatedDocs };
+    expect((docs.menu as { items: Record<string, { stock: number }> }).items.cro!.stock).toBe(2);
+
+    // 4. An undelivered supply also blocks removal, until delivered
+    const orderedSupply = evaluateSchemaPatch({
+      docName: "supplies",
+      schema: CAFE_SCHEMAS.supplies!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: peter,
+      roles: new Set(["buyer"]),
+      rolesSource: CAFE_ROLES,
+      patch: [{ op: "add", path: "/items/s1", value: { itemId: "cro", qty: 5, supplier: "nick", terms: "Net 7" } }],
+    });
+    docs = { ...docs, ...orderedSupply.updatedDocs };
+
+    expect(() =>
+      evaluateSchemaPatch({
+        docName: "menu",
+        schema: CAFE_SCHEMAS.menu!,
+        schemas: CAFE_SCHEMAS,
+        docs,
+        actor: peter,
+        roles: new Set(["manager"]),
+        patch: [{ op: "remove", path: "/items/cro" }],
+      }),
+    ).toThrow('Cannot remove "Croissant" while 1 undelivered supply order(s) use it');
+
+    // Once delivered, no open orders or undelivered supplies reference croissant -> removal succeeds
+    const deliveredSupply = evaluateSchemaPatch({
+      docName: "supplies",
+      schema: CAFE_SCHEMAS.supplies!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: nick,
+      roles: new Set(["supplier"]),
+      rolesSource: CAFE_ROLES,
+      patch: [{ op: "replace", path: "/items/s1/status", value: "delivered" }],
+    });
+    docs = { ...docs, ...deliveredSupply.updatedDocs };
+
+    const menuViewAfter = projectDocumentForActor(
+      "menu",
+      CAFE_SCHEMAS.menu,
+      docs.menu,
+      peter,
+      new Set(["manager"]),
+      docs,
+    ) as { items: Record<string, { canRemove: boolean }> };
+    expect(menuViewAfter.items.cro!.canRemove).toBe(true);
+
+    const removed = evaluateSchemaPatch({
+      docName: "menu",
+      schema: CAFE_SCHEMAS.menu!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: peter,
+      roles: new Set(["manager"]),
+      patch: [{ op: "remove", path: "/items/cro" }],
+    });
+    expect((removed.updatedDocs.menu as { items: Record<string, unknown> }).items.cro).toBeUndefined();
+  });
+
+  test("Story: retiring a menu item via ref+where blocks new orders while existing orders still cancel cleanly", () => {
+    let docs: Record<string, unknown> = makeSeedDocs();
+
+    // 1. Nora places Ann's order for 1 croissant (stock 2 -> 1)
+    const placed = evaluateSchemaPatch({
+      docName: "orders",
+      schema: CAFE_SCHEMAS.orders!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: nora,
+      roles: new Set(["till"]),
+      patch: [{ op: "add", path: "/items/a", value: { customer: "Ann", lines: [{ itemId: "cro", qty: 1 }] } }],
+    });
+    docs = { ...docs, ...placed.updatedDocs };
+
+    // 2. Peter retires croissant instead of deleting it
+    const retired = evaluateSchemaPatch({
+      docName: "menu",
+      schema: CAFE_SCHEMAS.menu!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: peter,
+      roles: new Set(["manager"]),
+      patch: [{ op: "replace", path: "/items/cro/status", value: "retired" }],
+    });
+    docs = { ...docs, ...retired.updatedDocs };
+
+    // 3. New order for retired croissant is refused in plain words
+    expect(() =>
+      evaluateSchemaPatch({
+        docName: "orders",
+        schema: CAFE_SCHEMAS.orders!,
+        schemas: CAFE_SCHEMAS,
+        docs,
+        actor: nora,
+        roles: new Set(["till"]),
+        patch: [{ op: "add", path: "/items/b", value: { customer: "Bob", lines: [{ itemId: "cro", qty: 1 }] } }],
+      }),
+    ).toThrow('"Croissant" is no longer on the menu');
+
+    // 4. Ann's existing open order still cancels cleanly and returns stock 1 -> 2
+    const cancelled = evaluateSchemaPatch({
+      docName: "orders",
+      schema: CAFE_SCHEMAS.orders!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: nora,
+      roles: new Set(["till"]),
+      patch: [{ op: "replace", path: "/items/a/status", value: "cancelled" }],
+    });
+    expect((cancelled.updatedDocs.menu as { items: Record<string, { stock: number }> }).items.cro!.stock).toBe(2);
+  });
+
+  test("Story: buyer cannot order supplies from Nora (no supplier role) and can order from Nick", () => {
+    const docs = makeSeedDocs();
+
+    // Peter tries to add a supply with Nora as supplier -> refused with Nora's name
+    expect(() =>
+      evaluateSchemaPatch({
+        docName: "supplies",
+        schema: CAFE_SCHEMAS.supplies!,
+        schemas: CAFE_SCHEMAS,
+        docs,
+        actor: peter,
+        roles: new Set(["buyer"]),
+        rolesSource: CAFE_ROLES,
+        patch: [
+          { op: "add", path: "/items/s1", value: { itemId: "cro", qty: 10, supplier: "nora", terms: "Net 7" } },
+        ],
+      }),
+    ).toThrow("Nora isn't a supplier");
+
+    // Unknown member id is also refused
+    expect(() =>
+      evaluateSchemaPatch({
+        docName: "supplies",
+        schema: CAFE_SCHEMAS.supplies!,
+        schemas: CAFE_SCHEMAS,
+        docs,
+        actor: peter,
+        roles: new Set(["buyer"]),
+        rolesSource: CAFE_ROLES,
+        patch: [
+          { op: "add", path: "/items/s1", value: { itemId: "cro", qty: 10, supplier: "stranger", terms: "Net 7" } },
+        ],
+      }),
+    ).toThrow("stranger isn't a supplier");
+
+    // Peter CAN order from Nick (who holds the supplier role)
+    const ok = evaluateSchemaPatch({
+      docName: "supplies",
+      schema: CAFE_SCHEMAS.supplies!,
+      schemas: CAFE_SCHEMAS,
+      docs,
+      actor: peter,
+      roles: new Set(["buyer"]),
+      rolesSource: CAFE_ROLES,
+      patch: [
+        { op: "add", path: "/items/s1", value: { itemId: "cro", qty: 10, supplier: "nick", terms: "Net 7" } },
+      ],
+    });
+    const s1 = (ok.updatedDocs.supplies as { items: Record<string, Record<string, unknown>> }).items.s1!;
+    expect(s1.supplier).toBe("nick");
+    expect(s1.buyer).toBe("peter");
   });
 
   test("projects viewer-specific rows and UI affordances (allowedMoves, editableFields, canAddItems)", () => {

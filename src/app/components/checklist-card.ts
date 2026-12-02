@@ -4,9 +4,13 @@ import "@awesome.me/webawesome/dist/components/card/card.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
 import "@awesome.me/webawesome/dist/components/input/input.js";
 import type WaInput from "@awesome.me/webawesome/dist/components/input/input.js";
-import type { AppToastDetail, DocPatchEventDetail } from "../../core/client/dom-sync.ts";
-import { htmlTemplate } from "../../core/client/template.ts";
-import { encodePointerSegment, type JsonPatchOperation } from "../../core/json-patch.ts";
+import {
+  encodePointerSegment,
+  htmlTemplate,
+  type AppToastDetail,
+  type DocPatchEventDetail,
+  type JsonPatchOperation,
+} from "patchwork/client";
 import "./checklist-item.ts";
 import type { ChecklistItem } from "./checklist-item.ts";
 
