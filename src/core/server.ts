@@ -9,6 +9,7 @@ import {
   MEMBERS_DOC,
   type Actor,
   type MembersDocument,
+  type PresenceSnapshot,
 } from "./auth.ts";
 import { createAuthRoutes, isSameOrigin, UNAUTHENTICATED_NOTE } from "./auth-routes.ts";
 import { parseDocRef } from "./client/dom-patch.ts";
@@ -28,7 +29,7 @@ import {
   type DocumentValidator,
   type ViewDefinition,
 } from "./store.ts";
-import { createWsHub, type WsData } from "./ws-hub.ts";
+import { createWsHub, type ProjectedEntry, type WsData } from "./ws-hub.ts";
 
 export type { ActivityEntry } from "./activity.ts";
 
@@ -134,6 +135,11 @@ export function createAppServer(options: AppServerOptions) {
     }
   }
 
+  let getPresence: () => PresenceSnapshot = () => ({
+    memberSessions: new Map(),
+    agentSessions: new Map(),
+  });
+
   const docAccess = createDocAccess({
     store,
     rootToken,
@@ -142,7 +148,7 @@ export function createAppServer(options: AppServerOptions) {
     schemas,
     rolesSource: options.rolesSource,
     getMembersDoc,
-    collectPresence: () => wsHub.collectPresence(),
+    collectPresence: () => getPresence(),
     recordActivity,
   });
 
@@ -153,6 +159,7 @@ export function createAppServer(options: AppServerOptions) {
     getMembersDoc,
     access: docAccess,
   });
+  getPresence = wsHub.collectPresence;
 
   const authRoutes = createAuthRoutes({
     rootToken,
@@ -315,8 +322,8 @@ export function createAppServer(options: AppServerOptions) {
             data: {
               actor,
               subscribedMembers: false,
-              sharedDocs: new Set(),
-              projectedDocs: new Map(),
+              sharedDocs: new Set<string>(),
+              projectedDocs: new Map<string, ProjectedEntry>(),
             },
           })
         ) {

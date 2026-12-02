@@ -238,8 +238,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
 
       // 2c. Deeper nested path (e.g. /orders/o1/lines/0/qty)
       const nestedName = tokens[2]!;
-      if (col.nested && nestedName in col.nested && col.nested[nestedName]!.immutable) {
-        throw new Error(immutableMsg(col.nested[nestedName]!.immutable, `Nested collection "${nestedName}" cannot be changed`));
+      const nestedSchema = col.nested?.[nestedName];
+      if (nestedSchema?.immutable) {
+        throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${nestedName}" cannot be changed`));
       }
       throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
     }

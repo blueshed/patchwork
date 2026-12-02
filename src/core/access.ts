@@ -1,13 +1,16 @@
 import { hashesEqual, hashToken } from "./crypto.ts";
 import { isRecord } from "./json-patch.ts";
 import type { Actor } from "./auth.ts";
-import type { DocumentSchemas } from "./schema-types.ts";
 
 export interface CapabilityScope {
   doc: string;
   collection: string;
   itemId: string;
   code: string;
+}
+
+export interface CapabilityDocSchema {
+  collections?: Record<string, { capabilityField?: string }>;
 }
 
 export interface RolesSource {
@@ -152,7 +155,7 @@ export function resolveActorRoles(
 /** Resolves a secret capability code to a single item across schema-declared capability collections. */
 export function resolveCapabilityActor(
   code: string,
-  schemas: DocumentSchemas | undefined,
+  schemas: Record<string, CapabilityDocSchema> | undefined,
   docs: Record<string, unknown>,
 ): Actor | null {
   const trimmed = code.trim();

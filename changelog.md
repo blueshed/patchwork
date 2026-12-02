@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.1] - 2026-12-02
+
+### Fixed
+- **Strict TypeScript LSP compatibility (`src/core/access.ts`, `src/core/server.ts`, `src/core/rules-eval.ts`):** Broke the circular type import between `access.ts` and `schema-types.ts` via a minimal `CapabilityDocSchema` interface, broke the `docAccess`/`wsHub` circular initializer in `server.ts`, explicitly typed `Set<string>` and `Map<string, ProjectedEntry>` in `/ws` upgrade data, and narrowed nested schema lookup cleanly under `noUncheckedIndexedAccess`.
+
 ## [0.13.0] - 2026-12-01
 
 ### Added
