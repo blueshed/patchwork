@@ -37,12 +37,21 @@ export function toKebabCase(key: string): string {
   return key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 }
 
+export function isValidAttrName(name: string): boolean {
+  return VALID_ATTR_RE.test(name);
+}
+
 export function isSafeAttrName(name: string): boolean {
   if (!VALID_ATTR_RE.test(name)) return false;
   const lower = name.toLowerCase();
   if (lower.startsWith("on")) return false;
   if (UNSAFE_ATTR_NAMES.has(lower)) return false;
   return true;
+}
+
+export function keyedMarkerAttr(slotName: string): string | null {
+  const attr = `data-${toKebabCase(slotName)}-keyed`;
+  return isSafeAttrName(attr) ? attr : null;
 }
 
 export function parseDocRef(value: unknown): string | null {
@@ -60,9 +69,10 @@ export function resolveItemTag(
   slotName: string,
   value?: unknown,
 ): string {
+  const slotTagAttr = `data-${toKebabCase(slotName)}-tag`;
   const raw =
     (isRecord(value) && typeof value.tag === "string" ? value.tag : null) ??
-    root.getAttribute(`data-${toKebabCase(slotName)}-tag`) ??
+    (isSafeAttrName(slotTagAttr) ? root.getAttribute(slotTagAttr) : null) ??
     root.getAttribute("data-item-tag") ??
     "div";
   const lower = raw.toLowerCase();

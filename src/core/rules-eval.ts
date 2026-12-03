@@ -1,9 +1,12 @@
-import { matchesAccessRule, type AccessContext, type RolesSource } from "./access.ts";
-import { attachDocumentAffordances, matchesEditableWhen, moveMatchesFrom, schemaUsesAffordances } from "./affordances.ts";
+import { isCapabilityActor, matchesAccessRule, type AccessContext, type RolesSource } from "./access.ts";
+import { matchesEditableWhen, moveMatchesFrom } from "./affordances.ts";
 import type { Actor } from "./auth.ts";
-import { applyPatch, isRecord, parsePointer, type JsonPatchOperation } from "./json-patch.ts";
+import { applyPatch, isForbiddenKey, isRecord, parsePointer, type JsonPatchOperation } from "./json-patch.ts";
 import {
+  assertCanReadItem,
+  assertWholeItemAddRules,
   checkRemoveGuards,
+  isFieldLockedByNumericEffect,
   validateFieldRules,
   validateItemFieldRules,
   type FieldCheckContext,
@@ -49,6 +52,7 @@ function getItemByKey(col: CollectionSchema, colVal: unknown, itemKey: string): 
     return isRecord(val) ? val : undefined;
   }
   if (col.kind === "keyed" && isRecord(colVal)) {
+    if (isForbiddenKey(itemKey) || !Object.hasOwn(colVal, itemKey)) return undefined;
     const val = colVal[itemKey];
     return isRecord(val) ? val : undefined;
   }
@@ -56,8 +60,9 @@ function getItemByKey(col: CollectionSchema, colVal: unknown, itemKey: string): 
 }
 
 function colHasProtectedFields(col: CollectionSchema): boolean {
+  if (col.capabilityField) return true;
   for (const field of Object.values(col.fields)) {
-    if (field.fill || field.immutable || field.moves?.length || field.editableWhen) return true;
+    if (field.fill || field.immutable || field.moves?.length || field.editableWhen || field.write) return true;
   }
   return Object.values(col.nested ?? {}).some((n) => Boolean(n.immutable));
 }
@@ -104,11 +109,19 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
     const top = tokens[0]!;
 
     // 1. Top-level scalar field: /<field>
-    if (top in fields) {
+    if (Object.hasOwn(fields, top)) {
       if (tokens.length !== 1) throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
       const field = fields[top]!;
       if (!allowedOpsFor(field).includes(op.op)) {
         throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+      }
+      if (op.op === "copy" || op.op === "move") {
+        throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+      }
+      if (op.op === "test" && actor !== undefined && isCapabilityActor(actor) && schema.read !== "public") {
+        if (!field.read || !matchesAccessRule(field.read, actor, { doc: docName, roles, item: rootDoc })) {
+          throw new Error(`Access denied for path "${op.path}"`);
+        }
       }
       if (op.op !== "test") {
         if (field.fill) throw new Error(field.fillMessage ?? `${top} is the server's to fill`);
@@ -118,7 +131,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         if (field.editableWhen && !matchesEditableWhen(field.editableWhen, rootDoc)) {
           throw new Error(field.editableWhen.message ?? `Field "${top}" cannot be edited in the current state`);
         }
-        assertWrite(field.write ?? schema.write, actor, { doc: docName, roles, item: rootDoc }, op.path);
+        assertWrite(isCapabilityActor(actor) ? field.write : (field.write ?? schema.write), actor, { doc: docName, roles, item: rootDoc }, op.path);
       }
       if (op.op === "add" || op.op === "replace" || op.op === "test") {
         validateFieldValue(op.path, field, op.value);
@@ -134,7 +147,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
     }
 
     // 2. Collection: /<collection>/...
-    if (top in collections) {
+    if (Object.hasOwn(collections, top)) {
       const col = collections[top]!;
       if (tokens.length === 1) throw new Error(`Replacing whole collection "${op.path}" is not allowed in "${docName}"`);
       const itemKey = tokens[1]!;
@@ -151,12 +164,13 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
       if (tokens.length === 2) {
         if (op.op === "add") {
           if (col.allowAdd === false) throw new Error(`Adding items at "${op.path}" is not allowed in "${docName}"`);
-          if (col.kind === "keyed" && existingItem !== undefined && colHasProtectedFields(col)) {
+          if (col.kind === "keyed" && existingItem !== undefined) {
             throw new Error(`Item "${itemKey}" already exists in "${docName}/${top}"`);
           }
-          const addCtx: AccessContext = { ...itemCtx, item: existingItem ?? (isRecord(op.value) ? op.value : undefined) };
-          assertWrite(col.add ?? col.write ?? schema.write, actor, addCtx, op.path);
+          const addCtx: AccessContext = { ...itemCtx, item: isRecord(op.value) ? op.value : undefined };
+          assertWrite(isCapabilityActor(actor) ? col.add : (col.add ?? col.write ?? schema.write), actor, addCtx, op.path);
           validateItemObject(op.path, col.fields, op.value, col.nested, true);
+          assertWholeItemAddRules(col, op.value as Record<string, unknown>, actor, addCtx, op.path);
           validateItemFieldRules(col, op.value as Record<string, unknown>, fieldCheckCtx);
           const filledItem = applyItemFills(col, existingItems, op.value as Record<string, unknown>, workDocs, actor ?? null);
           validateItemObject(op.path, col.fields, filledItem, col.nested, false);
@@ -173,7 +187,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "remove") {
           if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
-          assertWrite(col.remove ?? col.write ?? schema.write, actor, itemCtx, op.path);
+          assertWrite(isCapabilityActor(actor) ? col.remove : (col.remove ?? col.write ?? schema.write), actor, itemCtx, op.path);
           checkRemoveGuards(col, itemKey, existingItem, workDocs);
           if (existingItem) {
             applyNumericEffects(col, { kind: "remove" }, existingItem, workDocs, mutatedDocs);
@@ -188,9 +202,11 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
             throw new Error(`Cannot move from "${op.from}" into "${op.path}" in "${docName}"`);
           }
           const fromItem = getItemByKey(col, colVal, fromTokens[1]!);
+          assertCanReadItem(col, docName, top, fromTokens[1]!, fromItem, actor, roles, op.from);
           assertWrite(col.write ?? schema.write, actor, { ...itemCtx, item: fromItem ?? existingItem }, op.path);
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "test") {
+          assertCanReadItem(col, docName, top, itemKey, existingItem, actor, roles, op.path);
           validateItemObject(op.path, col.fields, op.value, col.nested, false);
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else {
@@ -201,13 +217,20 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
 
       // 2b. Item field: /<collection>/<key>/<field>
       if (tokens.length === 3) {
+        if (op.op === "test") assertCanReadItem(col, docName, top, itemKey, existingItem, actor, roles, op.path);
         if (!existingItem) throw new Error(`Item "${itemKey}" not found in "${docName}/${top}"`);
         const fieldName = tokens[2]!;
+        if (op.op === "copy" || op.op === "move") {
+          throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+        }
 
-        if (col.nested && fieldName in col.nested) {
+        if (col.nested && Object.hasOwn(col.nested, fieldName)) {
           const nestedSchema = col.nested[fieldName]!;
           if (op.op !== "test" && nestedSchema.immutable) {
             throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${fieldName}" cannot be changed`));
+          }
+          if (op.op !== "test" && isFieldLockedByNumericEffect(col, fieldName, existingItem)) {
+            throw new Error(`Nested collection "${fieldName}" cannot be changed after numeric effect applied`);
           }
           if (op.op !== "test") assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
           let nextOp: JsonPatchOperation = op;
@@ -231,7 +254,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           continue;
         }
 
-        if (!(fieldName in col.fields)) {
+        if (!Object.hasOwn(col.fields, fieldName)) {
           throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
         }
         const field = col.fields[fieldName]!;
@@ -278,6 +301,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         // Regular item field
         if (field.fill) throw new Error(field.fillMessage ?? `${fieldName} is the server's to fill`);
         if (field.immutable) throw new Error(immutableMsg(field.immutable, `Field "${op.path}" cannot be changed`));
+        if (isFieldLockedByNumericEffect(col, fieldName, existingItem)) {
+          throw new Error(`Field "${op.path}" cannot be changed after numeric effect applied`);
+        }
         if (field.editableWhen && !matchesEditableWhen(field.editableWhen, existingItem)) {
           throw new Error(field.editableWhen.message ?? `Field "${fieldName}" cannot be edited in the current state`);
         }
@@ -294,7 +320,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
 
       // 2c. Deeper nested path (e.g. /orders/o1/lines/0/qty)
       const nestedName = tokens[2]!;
-      const nestedSchema = col.nested?.[nestedName];
+      const nestedSchema = col.nested && Object.hasOwn(col.nested, nestedName) ? col.nested[nestedName] : undefined;
       if (nestedSchema?.immutable) {
         throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${nestedName}" cannot be changed`));
       }
@@ -315,50 +341,4 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
   return { updatedDocs };
 }
 
-export function schemaNeedsPerSocketProjection(schema: DocumentSchema | undefined): boolean {
-  if (!schema) return false;
-  if (schemaUsesAffordances(schema)) return true;
-  return Object.values(schema.collections ?? {}).some((col) => Boolean(col.readItem || col.capabilityField));
-}
-
-/**
- * Projects a document for a specific viewer: strips rows hidden by `readItem` or
- * capability scope, then attaches viewer-specific UI affordances when enabled.
- */
-export function projectDocumentForActor(
-  docName: string,
-  schema: DocumentSchema | undefined,
-  doc: unknown,
-  actor: Actor | null,
-  roles?: ReadonlySet<string>,
-  docs?: Record<string, unknown>,
-): unknown {
-  if (!schema || !isRecord(doc)) return doc;
-  const filtered: Record<string, unknown> = { ...doc };
-
-  for (const [colName, col] of Object.entries(schema.collections ?? {})) {
-    const rawCol = filtered[colName];
-    const capMatchesCol = actor?.capability?.doc === docName && actor.capability.collection === colName;
-    if (!col.readItem && !capMatchesCol) continue;
-
-    const allowRow = (itemId: string, item: unknown): boolean => {
-      if (!isRecord(item)) return false;
-      if (col.readItem) {
-        return matchesAccessRule(col.readItem, actor, { doc: docName, collection: colName, itemId, item, roles });
-      }
-      return actor?.capability?.itemId === itemId;
-    };
-
-    if (col.kind === "keyed" && isRecord(rawCol)) {
-      const nextCol: Record<string, unknown> = {};
-      for (const [itemId, item] of Object.entries(rawCol)) {
-        if (allowRow(itemId, item)) nextCol[itemId] = item;
-      }
-      filtered[colName] = nextCol;
-    } else if (col.kind === "array" && Array.isArray(rawCol)) {
-      filtered[colName] = rawCol.filter((item, idx) => allowRow(String(idx), item));
-    }
-  }
-
-  return attachDocumentAffordances(docName, schema, filtered, actor, roles, docs);
-}
+export { projectDocumentForActor, schemaNeedsPerSocketProjection } from "./affordances.ts";

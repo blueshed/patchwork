@@ -2,10 +2,11 @@ import type { HTMLBundle } from "bun";
 import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { DocPolicies, RolesSource } from "./access.ts";
-import { ACTIVITY_DOC, createActivityLog } from "./activity.ts";
+import { ACTIVITY_DOC, createActivityLog, type ActivityEntry } from "./activity.ts";
 import {
   createInitialMembersDoc,
   extractRequestToken,
+  isMembersDoc,
   MEMBERS_DOC,
   resolveSealKey,
   type Actor,
@@ -31,9 +32,11 @@ import {
 import { mergePresence } from "./presence.ts";
 import {
   isSameOrigin,
+  isSecureRequest,
   resolveClientIp,
   resolvePublicOrigin,
   resolveTrustProxy,
+  withSecurityHeaders,
   type ProxyConfig,
 } from "./proxy.ts";
 import { createRateLimiter } from "./rate-limit.ts";
@@ -98,7 +101,7 @@ function seedMissingDocuments(seedDir: string, targetDir: string): void {
   if (!existsSync(seedDir)) return;
   mkdirSync(targetDir, { recursive: true });
   for (const entry of readdirSync(seedDir)) {
-    if (!entry.endsWith(".json") || entry === `${MEMBERS_DOC}.json`) continue;
+    if (!entry.endsWith(".json") || isMembersDoc(entry.slice(0, -5))) continue;
     const dest = join(targetDir, entry);
     if (!existsSync(dest)) copyFileSync(join(seedDir, entry), dest);
   }
@@ -136,7 +139,8 @@ export function createAppServer(options: AppServerOptions) {
     options.maxRateLimitEntries,
   );
   const shellLoader = createShellLoader(options.html, development);
-  const activityLog = createActivityLog(dataDir);
+  let canViewActivity = (_entry: ActivityEntry, _actor: Actor | null, _roles?: ReadonlySet<string>) => true;
+  const activityLog = createActivityLog(dataDir, { canViewEntry: (e, a, r) => canViewActivity(e, a, r) });
   const views = [
     ...(options.views ?? []),
     ...(options.collectionViews ?? []).map((cv) => createCollectionView(cv, schemas)),
@@ -188,7 +192,8 @@ export function createAppServer(options: AppServerOptions) {
     recordActivity,
   });
 
-  const wsHub = createWsHub({ store, rootToken, sealKey, getMembersDoc, access: docAccess });
+  canViewActivity = (entry, actor, roles) => Boolean(actor && (isMembersDoc(entry.doc) ? actor.isBdfl && !actor.isAgent : docAccess.canRead(actor, entry.doc, null, roles)));
+  const wsHub = createWsHub({ store, rootToken, sealKey, getMembersDoc, access: docAccess, getPresence: () => getPresence() });
   const mcpSessions = createMcpSessionManager({
     store,
     rootToken,
@@ -238,6 +243,7 @@ export function createAppServer(options: AppServerOptions) {
     rootToken,
     access: docAccess,
     sessions: mcpSessions,
+    proxyConfig,
     authWithLimit,
   });
 
@@ -292,13 +298,14 @@ export function createAppServer(options: AppServerOptions) {
       }
     }
 
-    return renderDocumentsHtml(
+    const htmlRes = renderDocumentsHtml(
       shellRes,
       docs,
-      (name) => (name === MEMBERS_DOC ? wsHub.getMembersViewRev() : store.getRevision(name)),
+      (name) => (isMembersDoc(name) ? wsHub.getMembersViewRev() : store.getRevision(name)),
       rootDoc,
       wsHub.getServerEpoch(),
     );
+    return withSecurityHeaders(htmlRes, isSecureRequest(req, proxyConfig), true);
   }
 
   const port = options.port !== undefined ? options.port : process.env.PORT ? Number(process.env.PORT) : undefined;
@@ -309,9 +316,7 @@ export function createAppServer(options: AppServerOptions) {
     ...(hostname ? { hostname } : {}),
     development,
     routes: {
-      "/_shell": shellLoader.needsBundleRoute
-        ? (options.html as HTMLBundle)
-        : () => new Response("Not Found", { status: 404 }),
+      ...(shellLoader.needsBundleRoute ? { [shellLoader.bundlePath]: options.html as HTMLBundle } : {}),
       "/health": {
         GET: () =>
           Response.json(
@@ -320,12 +325,12 @@ export function createAppServer(options: AppServerOptions) {
           ),
       },
       "/auth/logout": { POST: (req) => authRoutes.logout(req) },
-      "/auth/action": { POST: (req) => authRoutes.action(req) },
-      "/auth/:token": { GET: (req, srv) => authRoutes.token(req, req.params.token, clientIp(req, srv)) },
+      "/auth/action": { POST: (req, srv) => authRoutes.action(req, clientIp(req, srv)) },
+      "/auth/:token": { GET: async (req, srv) => withSecurityHeaders(await authRoutes.token(req, req.params.token, clientIp(req, srv)), isSecureRequest(req, proxyConfig), true) },
       "/": (req, srv) => renderPage(req, srv, "workspace"),
       "/p/:page": (req, srv) => {
         const page = req.params.page;
-        if (!VALID_DOC_NAME.test(page) || page === MEMBERS_DOC) return renderNotePage("Page not found.", 404);
+        if (!VALID_DOC_NAME.test(page) || isMembersDoc(page)) return renderNotePage("Page not found.", 404);
         return renderPage(req, srv, page);
       },
       "/mcp": mcpRoutes,

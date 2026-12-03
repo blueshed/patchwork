@@ -6,10 +6,28 @@ export type JsonPatchOperation =
   | { op: "copy"; from: string; path: string }
   | { op: "test"; path: string; value: unknown };
 
-export const VALID_DOC_NAME = /^[a-z0-9_-]+$/i;
+export const VALID_DOC_NAME = /^[a-z0-9_-]+$/;
+
+export function isForbiddenKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function assertNoForbiddenKeys(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoForbiddenKeys(item);
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const key of Object.keys(value)) {
+    if (isForbiddenKey(key)) {
+      throw new Error(`Forbidden property key "${key}"`);
+    }
+    assertNoForbiddenKeys(value[key]);
+  }
 }
 
 export function encodePointerSegment(segment: string): string {
@@ -25,7 +43,13 @@ export function parsePointer(path: string): string[] {
   if (!path.startsWith("/")) {
     throw new Error(`Invalid JSON Pointer "${path}": must start with "/"`);
   }
-  return path.slice(1).split("/").map(decodePointerSegment);
+  const segments = path.slice(1).split("/").map(decodePointerSegment);
+  for (const segment of segments) {
+    if (isForbiddenKey(segment)) {
+      throw new Error(`Forbidden pointer segment "${segment}" in "${path}"`);
+    }
+  }
+  return segments;
 }
 
 export function parseArrayIndex(
@@ -56,7 +80,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
     const keysB = Object.keys(b);
     return (
       keysA.length === keysB.length &&
-      keysA.every((key) => key in b && deepEqual(a[key], b[key]))
+      keysA.every((key) => Object.hasOwn(b, key) && deepEqual(a[key], b[key]))
     );
   }
   return false;
@@ -76,7 +100,7 @@ function resolveParent(
     if (Array.isArray(current)) {
       const idx = parseArrayIndex(segment, current.length, false);
       current = current[idx];
-    } else if (isRecord(current) && segment in current) {
+    } else if (isRecord(current) && Object.hasOwn(current, segment)) {
       current = current[segment];
     } else {
       throw new Error(`Path segment "${segment}" does not exist`);
@@ -97,7 +121,7 @@ function getAtPointer(root: unknown, path: string): unknown {
     if (Array.isArray(current)) {
       const idx = parseArrayIndex(segment, current.length, false);
       current = current[idx];
-    } else if (isRecord(current) && segment in current) {
+    } else if (isRecord(current) && Object.hasOwn(current, segment)) {
       current = current[segment];
     } else {
       throw new Error(`Path "${path}" does not exist`);
@@ -111,6 +135,7 @@ function applyOperation(doc: unknown, operation: JsonPatchOperation): unknown {
 
   switch (operation.op) {
     case "add": {
+      assertNoForbiddenKeys(operation.value);
       const value = structuredClone(operation.value);
       if (segments.length === 0) return value;
       const { parent, key } = resolveParent(doc, segments);
@@ -132,7 +157,7 @@ function applyOperation(doc: unknown, operation: JsonPatchOperation): unknown {
         const idx = parseArrayIndex(key, parent.length, false);
         parent.splice(idx, 1);
       } else {
-        if (!(key in parent)) {
+        if (!Object.hasOwn(parent, key)) {
           throw new Error(`Path "${operation.path}" does not exist`);
         }
         delete parent[key];
@@ -141,6 +166,7 @@ function applyOperation(doc: unknown, operation: JsonPatchOperation): unknown {
     }
 
     case "replace": {
+      assertNoForbiddenKeys(operation.value);
       const value = structuredClone(operation.value);
       if (segments.length === 0) return value;
       const { parent, key } = resolveParent(doc, segments);
@@ -148,7 +174,7 @@ function applyOperation(doc: unknown, operation: JsonPatchOperation): unknown {
         const idx = parseArrayIndex(key, parent.length, false);
         parent[idx] = value;
       } else {
-        if (!(key in parent)) {
+        if (!Object.hasOwn(parent, key)) {
           throw new Error(`Path "${operation.path}" does not exist`);
         }
         parent[key] = value;
@@ -202,7 +228,7 @@ export function isJsonPatch(value: unknown): value is JsonPatchOperation[] {
       case "add":
       case "replace":
       case "test":
-        return "value" in item;
+        return Object.hasOwn(item, "value");
       case "remove":
         return true;
       case "move":
@@ -232,7 +258,7 @@ export function diffJson(
   if (isRecord(prev) && isRecord(next)) {
     const ops: JsonPatchOperation[] = [];
     for (const key of Object.keys(prev)) {
-      if (!(key in next)) {
+      if (!Object.hasOwn(next, key)) {
         ops.push({
           op: "remove",
           path: `${basePath}/${encodePointerSegment(key)}`,
@@ -241,7 +267,7 @@ export function diffJson(
     }
     for (const key of Object.keys(next)) {
       const path = `${basePath}/${encodePointerSegment(key)}`;
-      if (!(key in prev)) {
+      if (!Object.hasOwn(prev, key)) {
         ops.push({ op: "add", path, value: structuredClone(next[key]) });
       } else {
         ops.push(...diffJson(prev[key], next[key], path));
@@ -270,4 +296,16 @@ export function diffJson(
   }
 
   return [{ op: "replace", path: basePath, value: structuredClone(next) }];
+}
+
+export interface ParsedDocTarget { name: string; params: URLSearchParams; canonical: string; hasQuery: boolean; }
+
+export function parseDocTarget(target: string): ParsedDocTarget {
+  const qIdx = target.indexOf("?");
+  if (qIdx === -1) return { name: target, params: new URLSearchParams(), canonical: target, hasQuery: false };
+  const name = target.slice(0, qIdx);
+  const rawParams = new URLSearchParams(target.slice(qIdx + 1));
+  const sorted = new URLSearchParams([...rawParams.entries()].sort(([a], [b]) => a.localeCompare(b)));
+  const qs = sorted.toString();
+  return { name, params: sorted, canonical: qs ? `${name}?${qs}` : name, hasQuery: qs.length > 0 };
 }

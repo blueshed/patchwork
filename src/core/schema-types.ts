@@ -119,6 +119,7 @@ export interface FieldSchema {
   max?: number;
   enum?: ReadonlyArray<ScalarValue>;
   ops?: PatchOp[];
+  read?: AccessRule;
   write?: AccessRule;
   immutable?: boolean | string;
   editableWhen?: EditableWhenRule;

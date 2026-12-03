@@ -32,13 +32,19 @@ function firstForwardedToken(header: string | null): string | null {
   return first || null;
 }
 
+function lastForwardedToken(header: string | null): string | null {
+  if (!header) return null;
+  const parts = header.split(",").map((p) => p.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : null;
+}
+
 export function resolveClientIp(
   req: Request,
   directIp: string | null | undefined,
   config?: ProxyConfig,
 ): string {
   if (config?.trustProxy) {
-    const forwarded = firstForwardedToken(req.headers.get("x-forwarded-for"));
+    const forwarded = lastForwardedToken(req.headers.get("x-forwarded-for"));
     if (forwarded) return forwarded;
     const realIp = req.headers.get("x-real-ip")?.trim();
     if (realIp) return realIp;
@@ -84,4 +90,43 @@ export function isSameOrigin(req: Request, config?: ProxyConfig): boolean {
   } catch {
     return false;
   }
+}
+
+export const DEFAULT_MAX_JSON_BYTES = 1024 * 1024;
+
+export async function readJsonWithLimit(
+  req: Request,
+  maxBytes = DEFAULT_MAX_JSON_BYTES,
+): Promise<{ ok: true; data: unknown } | { ok: false; status: 400 | 413; message: string }> {
+  const lenHeader = req.headers.get("content-length");
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, status: 413, message: "Request body too large" };
+    }
+  }
+  const text = await req.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    return { ok: false, status: 413, message: "Request body too large" };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, status: 400, message: "Invalid JSON payload" };
+  }
+}
+
+const DEFAULT_HTML_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'";
+
+export function withSecurityHeaders(res: Response, secure: boolean, isHtml = false): Response {
+  const headers = new Headers(res.headers);
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  if (secure) headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+  if (isHtml && !headers.has("content-security-policy")) {
+    headers.set("content-security-policy", DEFAULT_HTML_CSP);
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }

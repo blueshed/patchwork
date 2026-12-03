@@ -1,9 +1,13 @@
 import {
+  isCapabilityActor,
+  matchesAccessRule,
   resolveMemberNameFromRolesDoc,
   resolveMemberRoles,
+  type AccessContext,
   type RolesSource,
 } from "./access.ts";
-import { isRecord } from "./json-patch.ts";
+import type { Actor } from "./auth.ts";
+import { isForbiddenKey, isRecord } from "./json-patch.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
@@ -22,7 +26,7 @@ export interface FieldCheckContext {
 
 function formatTemplate(template: string, vars: Record<string, string>): string {
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) =>
-    key in vars ? vars[key]! : match,
+    Object.hasOwn(vars, key) ? vars[key]! : match,
   );
 }
 
@@ -60,14 +64,14 @@ export function matchesWhere(
 ): boolean {
   if (!where) return true;
   for (const [key, predicate] of Object.entries(where)) {
-    if (!matchesPredicate(predicate, item[key])) return false;
+    if (!matchesPredicate(predicate, Object.hasOwn(item, key) ? item[key] : undefined)) return false;
   }
   return true;
 }
 
 function getCollectionItems(doc: unknown, collectionName: string): Record<string, unknown>[] {
   if (!isRecord(doc)) return [];
-  const colVal = doc[collectionName];
+  const colVal = Object.hasOwn(doc, collectionName) ? doc[collectionName] : undefined;
   if (Array.isArray(colVal)) return colVal.filter(isRecord);
   if (isRecord(colVal)) return Object.values(colVal).filter(isRecord);
   return [];
@@ -162,9 +166,9 @@ export function validateFieldRules(
         : `Unknown ${fieldName} "${String(value ?? "")}"`;
       throw new Error(msg);
     }
-    const targetDoc = ctx.docs[ref.doc];
-    const targetCol = isRecord(targetDoc) ? targetDoc[ref.collection] : undefined;
-    const target = isRecord(targetCol) ? targetCol[value] : undefined;
+    const targetDoc = Object.hasOwn(ctx.docs, ref.doc) ? ctx.docs[ref.doc] : undefined;
+    const targetCol = isRecord(targetDoc) && Object.hasOwn(targetDoc, ref.collection) ? targetDoc[ref.collection] : undefined;
+    const target = !isForbiddenKey(value) && isRecord(targetCol) && Object.hasOwn(targetCol, value) ? targetCol[value] : undefined;
     if (!isRecord(target)) {
       const msg = ref.missingMessage
         ? formatTemplate(ref.missingMessage, {
@@ -226,19 +230,93 @@ export function validateItemFieldRules(
   ctx: FieldCheckContext,
 ): void {
   for (const [name, field] of Object.entries(col.fields)) {
-    if ((field.ref || field.hasRole) && item[name] !== undefined) {
+    if ((field.ref || field.hasRole) && Object.hasOwn(item, name) && item[name] !== undefined) {
       validateFieldRules(name, field, item[name], ctx);
     }
   }
   for (const [nestedName, nested] of Object.entries(col.nested ?? {})) {
-    const arr = item[nestedName];
+    const arr = Object.hasOwn(item, nestedName) ? item[nestedName] : undefined;
     if (!Array.isArray(arr)) continue;
     for (const el of arr) {
       if (!isRecord(el)) continue;
       for (const [name, field] of Object.entries(nested.fields)) {
-        if ((field.ref || field.hasRole) && el[name] !== undefined) {
+        if ((field.ref || field.hasRole) && Object.hasOwn(el, name) && el[name] !== undefined) {
           validateFieldRules(name, field, el[name], ctx);
         }
+      }
+    }
+  }
+}
+
+/** Ensures an actor is allowed to read a specific collection item (prevents test/copy/move read oracles). */
+export function assertCanReadItem(
+  col: CollectionSchema,
+  docName: string,
+  colName: string,
+  itemKey: string,
+  item: Record<string, unknown> | undefined,
+  actor: Actor | null | undefined,
+  roles: ReadonlySet<string> | undefined,
+  pathLabel: string,
+): void {
+  if (actor === undefined) return;
+  if (isCapabilityActor(actor)) {
+    const cap = actor!.capability!;
+    const matched = cap.doc === docName && cap.collection === colName && cap.itemId === itemKey;
+    if (!matched && col.readItem !== "public") {
+      throw new Error(`Access denied for path "${pathLabel}"`);
+    }
+  }
+  if (col.readItem) {
+    const ctx: AccessContext = { doc: docName, collection: colName, itemId: itemKey, item, roles };
+    if (!item || !matchesAccessRule(col.readItem, actor, ctx)) {
+      throw new Error(`Access denied for path "${pathLabel}"`);
+    }
+  }
+}
+
+/** Returns true if editing `fieldName` on `item` would mutate inputs of an already-applied NumericEffect. */
+export function isFieldLockedByNumericEffect(
+  col: CollectionSchema,
+  fieldName: string,
+  item: Record<string, unknown>,
+): boolean {
+  for (const eff of col.effects ?? []) {
+    const touches = eff.forEach
+      ? eff.forEach === fieldName
+      : eff.keyField === fieldName || (typeof eff.delta === "object" && eff.delta.field === fieldName);
+    if (!touches) continue;
+    if (eff.where && !matchesWhere(eff.where, item)) continue;
+    if (eff.on === "add") return true;
+    if (eff.on === "move" && eff.to !== undefined) {
+      const statusField = eff.statusField ?? "status";
+      const cur = Object.hasOwn(item, statusField) ? item[statusField] : undefined;
+      if (Array.isArray(eff.to) ? eff.to.includes(String(cur)) : cur === eff.to) return true;
+    }
+  }
+  return false;
+}
+
+/** Enforces per-field write rules and initial move states on whole-item add. */
+export function assertWholeItemAddRules(
+  col: CollectionSchema,
+  rawItem: Record<string, unknown>,
+  actor: Actor | null | undefined,
+  addCtx: AccessContext,
+  basePath: string,
+): void {
+  for (const [k, field] of Object.entries(col.fields)) {
+    if (!Object.hasOwn(rawItem, k) || rawItem[k] === undefined) continue;
+    if (!field.required && actor !== undefined && field.write && !matchesAccessRule(field.write, actor, addCtx)) {
+      throw new Error(`Write access denied for path "${basePath}/${k}"`);
+    }
+    if (field.moves?.length && !field.fill) {
+      const val = String(rawItem[k]);
+      const validStart = field.moves.some((m) =>
+        Array.isArray(m.from) ? m.from.includes(val) : m.from === "*" || m.from === val,
+      );
+      if (!validStart) {
+        throw new Error(field.invalidMoveMessage ?? `Invalid initial state "${val}" for "${basePath}/${k}"`);
       }
     }
   }

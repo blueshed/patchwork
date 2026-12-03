@@ -1,6 +1,6 @@
 {
   "name": "patchwork",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Framework-free live multiplayer web runtime built with Bun, Light DOM state, RFC 6902 JSON Patch, link auth, and MCP.",
   "license": "MIT",
   "homepage": "https://github.com/blueshed/patchwork",

@@ -1,7 +1,7 @@
 import type { RolesSource } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { generateToken } from "./crypto.ts";
-import { isRecord } from "./json-patch.ts";
+import { isForbiddenKey, isRecord } from "./json-patch.ts";
 import { matchesWhere } from "./rules-checks.ts";
 import type {
   CollectionSchema,
@@ -69,14 +69,14 @@ function resolveCopyValue(
   row: Record<string, unknown>,
   docs: Record<string, unknown>,
 ): unknown {
-  const key = row[fill.keyField];
-  if (typeof key !== "string" || !key.trim()) {
+  const key = Object.hasOwn(row, fill.keyField) ? row[fill.keyField] : undefined;
+  if (typeof key !== "string" || !key.trim() || isForbiddenKey(key)) {
     throw new Error(fill.missingMessage ?? `Missing "${fill.keyField}" for lookup`);
   }
-  const srcDoc = docs[fill.fromDoc];
-  const srcCol = isRecord(srcDoc) ? srcDoc[fill.fromCollection] : undefined;
-  const target = isRecord(srcCol) ? srcCol[key] : undefined;
-  if (!isRecord(target) || target[fill.fromField] === undefined) {
+  const srcDoc = Object.hasOwn(docs, fill.fromDoc) ? docs[fill.fromDoc] : undefined;
+  const srcCol = isRecord(srcDoc) && Object.hasOwn(srcDoc, fill.fromCollection) ? srcDoc[fill.fromCollection] : undefined;
+  const target = isRecord(srcCol) && Object.hasOwn(srcCol, key) ? srcCol[key] : undefined;
+  if (!isRecord(target) || !Object.hasOwn(target, fill.fromField) || target[fill.fromField] === undefined) {
     throw new Error(
       fill.missingMessage ??
         `Referenced "${key}" not found in "${fill.fromDoc}/${fill.fromCollection}"`,
@@ -90,7 +90,7 @@ function refuseCallerFilledFields(
   raw: Record<string, unknown>,
 ): void {
   for (const [name, field] of Object.entries(fields)) {
-    if (field.fill && raw[name] !== undefined) {
+    if (field.fill && Object.hasOwn(raw, name) && raw[name] !== undefined) {
       throw new Error(field.fillMessage ?? `${name} is the server's to fill`);
     }
   }
@@ -242,7 +242,7 @@ function formatEffectMessage(
     }
   }
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) =>
-    key in vars ? vars[key]! : match,
+    Object.hasOwn(vars, key) ? vars[key]! : match,
   );
 }
 
@@ -275,8 +275,8 @@ function resolveEffectUpdates(
 
   const deltasByKey = new Map<string, number>();
   for (const row of rows) {
-    const key = row[effect.keyField];
-    if (typeof key !== "string" || !key.trim()) {
+    const key = Object.hasOwn(row, effect.keyField) ? row[effect.keyField] : undefined;
+    if (typeof key !== "string" || !key.trim() || isForbiddenKey(key)) {
       throw new Error(effect.missingMessage ?? `Missing "${effect.keyField}" for numeric effect`);
     }
     let delta: number;
@@ -292,8 +292,8 @@ function resolveEffectUpdates(
     deltasByKey.set(key, roundNum((deltasByKey.get(key) ?? 0) + delta));
   }
 
-  const targetDoc = docs[effect.targetDoc];
-  const targetCol = isRecord(targetDoc) ? targetDoc[effect.targetCollection] : undefined;
+  const targetDoc = Object.hasOwn(docs, effect.targetDoc) ? docs[effect.targetDoc] : undefined;
+  const targetCol = isRecord(targetDoc) && Object.hasOwn(targetDoc, effect.targetCollection) ? targetDoc[effect.targetCollection] : undefined;
   if (!isRecord(targetCol)) {
     throw new Error(
       effect.missingMessage ??
@@ -304,14 +304,14 @@ function resolveEffectUpdates(
   const updates: EffectDeltaUpdate[] = [];
   for (const [targetKey, delta] of deltasByKey) {
     if (delta === 0) continue;
-    const targetItem = targetCol[targetKey];
+    const targetItem = !isForbiddenKey(targetKey) && Object.hasOwn(targetCol, targetKey) ? targetCol[targetKey] : undefined;
     if (!isRecord(targetItem)) {
       throw new Error(
         effect.missingMessage ??
           `Target "${targetKey}" not found in "${effect.targetDoc}/${effect.targetCollection}"`,
       );
     }
-    const current = targetItem[effect.targetField];
+    const current = Object.hasOwn(targetItem, effect.targetField) ? targetItem[effect.targetField] : undefined;
     if (typeof current !== "number" || !Number.isFinite(current)) {
       throw new Error(
         `Target field "${effect.targetDoc}/${effect.targetCollection}/${targetKey}/${effect.targetField}" is not numeric`,
@@ -363,7 +363,7 @@ export function canApplyNumericEffects(
   if (!col.effects?.length || !docs) return true;
   for (const effect of col.effects) {
     if (!effectMatches(effect, trigger, item)) continue;
-    if (!(effect.targetDoc in docs)) continue;
+    if (!Object.hasOwn(docs, effect.targetDoc)) continue;
     try {
       resolveEffectUpdates(effect, item, docs);
     } catch {

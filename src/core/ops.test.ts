@@ -68,7 +68,7 @@ describe("Track 4 (#65): reverse-proxy helpers & bounded TTL rate limiter", () =
   test("resolves client IP, secure flag, and same-origin strictly under TRUST_PROXY and PUBLIC_ORIGIN", () => {
     const req = new Request("http://127.0.0.1:3000/ws", {
       headers: {
-        "x-forwarded-for": "203.0.113.5, 10.0.0.1",
+        "x-forwarded-for": "198.51.100.99, 203.0.113.5",
         "x-forwarded-proto": "https",
         "x-forwarded-host": "cafe.example.com",
         origin: "https://cafe.example.com",

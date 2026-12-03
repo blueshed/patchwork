@@ -4,6 +4,7 @@ import type { DocAccess } from "./doc-access.ts";
 import { isRecord } from "./json-patch.ts";
 import { handleMcpMessage } from "./mcp.ts";
 import { collectPresence, type PresenceSnapshot } from "./presence.ts";
+import { isSameOrigin, readJsonWithLimit, type ProxyConfig } from "./proxy.ts";
 import type { DocumentSchemas } from "./schema.ts";
 import { parseDocTarget, type JsonDocumentStore } from "./store.ts";
 
@@ -15,12 +16,16 @@ export interface McpSessionManagerOptions {
   onPresenceChange: () => void;
 }
 
+const MAX_MCP_SESSIONS = 256;
+const MCP_SESSION_TTL_MS = 30 * 60 * 1000;
+
 interface McpSession {
   id: string;
   actor: Actor | null;
   subscriptions: Set<string>;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
   keepalive: ReturnType<typeof setInterval> | null;
+  lastSeen: number;
 }
 
 const encoder = new TextEncoder();
@@ -57,15 +62,25 @@ export function createMcpSessionManager(options: McpSessionManagerOptions) {
     if (wasOpen && notify) onPresenceChange();
   }
 
+  function pruneSessions(now = Date.now()): void {
+    for (const [id, s] of sessions) {
+      if (!s.controller && now - s.lastSeen >= MCP_SESSION_TTL_MS) sessions.delete(id);
+    }
+    while (sessions.size >= MAX_MCP_SESSIONS) {
+      let oldestId: string | null = null;
+      let oldestTime = Infinity;
+      for (const [id, s] of sessions) {
+        if (!s.controller && s.lastSeen < oldestTime) { oldestTime = s.lastSeen; oldestId = id; }
+      }
+      if (!oldestId) break;
+      sessions.delete(oldestId);
+    }
+  }
+
   function createSession(actor: Actor | null): string {
+    pruneSessions();
     const id = randomUUID();
-    sessions.set(id, {
-      id,
-      actor,
-      subscriptions: new Set(),
-      controller: null,
-      keepalive: null,
-    });
+    sessions.set(id, { id, actor, subscriptions: new Set(), controller: null, keepalive: null, lastSeen: Date.now() });
     return id;
   }
 
@@ -73,7 +88,12 @@ export function createMcpSessionManager(options: McpSessionManagerOptions) {
     if (!id) return null;
     const session = sessions.get(id);
     if (!session) return null;
+    if (!session.controller && Date.now() - session.lastSeen >= MCP_SESSION_TTL_MS) {
+      sessions.delete(id);
+      return null;
+    }
     if (!actorsMatch(session.actor, actor)) return null;
+    session.lastSeen = Date.now();
     return session;
   }
 
@@ -245,6 +265,7 @@ export interface McpRouteDeps<TSrv> {
   rootToken: string | null;
   access: DocAccess;
   sessions: McpSessionManager;
+  proxyConfig?: ProxyConfig;
   authWithLimit: (
     req: Request,
     srv: TSrv,
@@ -253,9 +274,22 @@ export interface McpRouteDeps<TSrv> {
 }
 
 export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
-  const { store, schemas, rootToken, access, sessions, authWithLimit } = deps;
+  const { store, schemas, rootToken, access, sessions, proxyConfig, authWithLimit } = deps;
   return {
     POST: async (req: Request, srv: TSrv): Promise<Response> => {
+      if (!isSameOrigin(req, proxyConfig)) {
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32003, message: "Cross-origin requests are not allowed" } },
+          { status: 403 },
+        );
+      }
+      const mediaType = req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Content-Type must be application/json" } },
+          { status: 415 },
+        );
+      }
       const auth = await authWithLimit(req, srv, Boolean(rootToken));
       if (auth.limited) {
         return Response.json(
@@ -269,17 +303,22 @@ export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
           { status: 401 },
         );
       }
-      let payload: unknown;
-      try {
-        payload = await req.json();
-      } catch {
+      const parsed = await readJsonWithLimit(req);
+      if (!parsed.ok) {
         return Response.json(
-          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
-          { status: 400 },
+          { jsonrpc: "2.0", id: null, error: { code: parsed.status === 413 ? -32013 : -32700, message: parsed.message } },
+          { status: parsed.status },
         );
       }
+      const payload = parsed.data;
       const reqSessionId = req.headers.get("mcp-session-id");
       const isInit = isRecord(payload) && payload.method === "initialize";
+      if (!isInit && reqSessionId && !sessions.getSession(reqSessionId, auth.actor)) {
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32004, message: "Unknown or expired MCP session" } },
+          { status: 404 },
+        );
+      }
       const sessionId =
         isInit && !sessions.getSession(reqSessionId, auth.actor)
           ? sessions.createSession(auth.actor)
@@ -298,6 +337,9 @@ export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
       return response === null ? new Response(null, { status: 202, headers }) : Response.json(response, { headers });
     },
     GET: async (req: Request, srv: TSrv): Promise<Response> => {
+      if (!isSameOrigin(req, proxyConfig)) {
+        return new Response("Cross-origin requests are not allowed", { status: 403 });
+      }
       const auth = await authWithLimit(req, srv, Boolean(rootToken));
       if (auth.limited) return new Response("Too many invalid authentication attempts", { status: 429 });
       if (rootToken && !auth.actor) return new Response("Authentication required", { status: 401 });
@@ -305,6 +347,9 @@ export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
       return sessions.openSseStream(sid, req, auth.actor);
     },
     DELETE: async (req: Request, srv: TSrv): Promise<Response> => {
+      if (!isSameOrigin(req, proxyConfig)) {
+        return new Response("Cross-origin requests are not allowed", { status: 403 });
+      }
       const auth = await authWithLimit(req, srv, Boolean(rootToken));
       if (auth.limited) return new Response("Too many invalid authentication attempts", { status: 429 });
       if (rootToken && !auth.actor) return new Response("Authentication required", { status: 401 });

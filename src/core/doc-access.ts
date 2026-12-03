@@ -10,6 +10,7 @@ import {
   authorizeRead,
   authorizeWrite,
   extractRequestToken,
+  isMembersDoc,
   MEMBERS_DOC,
   projectMembersForActor,
   resolveActor,
@@ -17,7 +18,7 @@ import {
   type MembersDocument,
   type PresenceSnapshot,
 } from "./auth.ts";
-import { applyPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
+import { applyPatch, isRecord, VALID_DOC_NAME, type JsonPatchOperation } from "./json-patch.ts";
 import { collectGuardDocs } from "./rules-checks.ts";
 import { collectRuleDocs } from "./rules-effects.ts";
 import {
@@ -166,14 +167,10 @@ export function createDocAccess(options: DocAccessOptions) {
     }
   }
 
-  function canRead(
-    actor: Actor | null,
-    target: string,
-    membersDoc: MembersDocument | null,
-    roles?: ReadonlySet<string>,
-  ): boolean {
+  function canRead(actor: Actor | null, target: string, membersDoc: MembersDocument | null, roles?: ReadonlySet<string>): boolean {
     const base = parseDocTarget(target).name;
-    if (base === MEMBERS_DOC) {
+    if (!VALID_DOC_NAME.test(base)) return false;
+    if (isMembersDoc(base)) {
       return Boolean(rootToken && sealKey && actor && !isCapabilityActor(actor));
     }
 
@@ -196,8 +193,9 @@ export function createDocAccess(options: DocAccessOptions) {
     if (membersDoc && !membersDoc.members.some((m) => m.id === actor.memberId)) {
       return false;
     }
-    if (viewDef?.read) {
-      return matchesAccessRule(viewDef.read, actor, { doc: base, roles });
+    if (viewDef) {
+      if (viewDef.read) return matchesAccessRule(viewDef.read, actor, { doc: base, roles });
+      return viewDef.deps.every((dep) => canRead(actor, dep, membersDoc, roles));
     }
     try {
       authorizeRead(actor, membersDoc, base, docPolicies, { doc: base, roles });
@@ -239,18 +237,11 @@ export function createDocAccess(options: DocAccessOptions) {
 
   async function readDocument(actor: Actor | null, target: string): Promise<unknown> {
     const base = parseDocTarget(target).name;
-    if (base === MEMBERS_DOC) {
+    if (!VALID_DOC_NAME.test(base)) throw new Error(`Invalid document name "${base}"`);
+    if (isMembersDoc(base)) {
       if (!rootToken || !sealKey) return { authEnabled: false };
-      if (!actor || isCapabilityActor(actor)) {
-        throw new Error(`Read access denied for "${MEMBERS_DOC}"`);
-      }
-      return projectMembersForActor(
-        await getMembersDoc(),
-        actor,
-        rootToken,
-        sealKey,
-        collectPresence(),
-      );
+      if (!actor || isCapabilityActor(actor)) throw new Error(`Read access denied for "${MEMBERS_DOC}"`);
+      return projectMembersForActor(await getMembersDoc(), actor, rootToken, sealKey, collectPresence());
     }
 
     const [membersDoc, roles] = await Promise.all([
@@ -270,26 +261,33 @@ export function createDocAccess(options: DocAccessOptions) {
   }
 
   async function createDocument(actor: Actor | null, doc: string, data: unknown): Promise<unknown> {
+    if (!VALID_DOC_NAME.test(doc)) throw new Error(`Invalid document name "${doc}"`);
     const [membersDoc, roles] = await Promise.all([
       rootToken ? getMembersDoc() : Promise.resolve(null),
       resolveRoles(actor),
     ]);
     if (rootToken || isCapabilityActor(actor)) {
       authorizeWrite(actor, membersDoc, { kind: "doc-create", doc }, docPolicies, { doc, roles });
-    } else if (doc === MEMBERS_DOC) {
+    } else if (isMembersDoc(doc)) {
       throw new Error("Set ROOT_TOKEN to enable member management");
+    }
+    const schema = schemas?.[doc];
+    if (schema && isRecord(data)) {
+      for (const [colName, col] of Object.entries(schema.collections ?? {})) {
+        const raw = Object.hasOwn(data, colName) ? data[colName] : undefined;
+        const hasItems = Array.isArray(raw) ? raw.length > 0 : isRecord(raw) && Object.keys(raw).length > 0;
+        const hasRules = Boolean(col.add || col.effects?.length || col.capabilityField || Object.values(col.fields).some((f) => f.fill || f.moves?.length || f.ref || f.hasRole || f.write));
+        if (hasItems && hasRules) throw new Error(`Create "${doc}" with empty "${colName}", then use patch_document to add items`);
+      }
     }
     const created = await store.create(doc, data);
     await recordActivity(actor, doc, `created ${doc}`);
+    if ((rootToken || isCapabilityActor(actor)) && !canRead(actor, doc, membersDoc, roles)) return { ok: true, doc };
     return created;
   }
 
-  async function patchDocument(
-    actor: Actor | null,
-    doc: string,
-    patch: JsonPatchOperation[],
-    patchOpts: PatchDocumentOptions = {},
-  ): Promise<unknown> {
+  async function patchDocument(actor: Actor | null, doc: string, patch: JsonPatchOperation[], patchOpts: PatchDocumentOptions = {}): Promise<unknown> {
+    if (!VALID_DOC_NAME.test(doc)) throw new Error(`Invalid document name "${doc}"`);
     const [membersDoc, roles] = await Promise.all([
       rootToken ? getMembersDoc() : Promise.resolve(null),
       resolveRoles(actor),
@@ -297,7 +295,7 @@ export function createDocAccess(options: DocAccessOptions) {
     const enforceAuth = Boolean(rootToken || isCapabilityActor(actor));
     if (enforceAuth) {
       authorizeWrite(actor, membersDoc, { kind: "doc-patch", doc, patch }, docPolicies, { doc, roles });
-    } else if (doc === MEMBERS_DOC) {
+    } else if (isMembersDoc(doc)) {
       throw new Error("Set ROOT_TOKEN to enable member management");
     }
 
@@ -310,6 +308,7 @@ export function createDocAccess(options: DocAccessOptions) {
     };
 
     const schema = schemas?.[doc];
+    if (isCapabilityActor(actor) && !schema) throw new Error(`Write access denied for "${doc}"`);
     let updated: unknown;
     let previewDocs: Record<string, unknown> | undefined;
     if (schema) {
@@ -344,6 +343,7 @@ export function createDocAccess(options: DocAccessOptions) {
     if (!patchOpts.dryRun) {
       await recordActivity(actor, doc, `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`);
     }
+    if (enforceAuth && !canRead(actor, doc, membersDoc, roles)) return { ok: true, doc };
     if (schema && enforceAuth) {
       const guardDocs = previewDocs ?? (await readGuardDocs(schema));
       return projectDocumentForActor(doc, schema, updated, actor, roles, guardDocs);

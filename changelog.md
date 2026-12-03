@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.16.0] - 2026-12-03
+
+### Security
+- **Prototype pollution & XSS hardening (`src/core/json-patch.ts`, `src/core/schema.ts`, `src/core/ssr.ts`, `src/core/client/dom-attrs.ts`, `src/core/client/dom-patch.ts`):** Rejected `__proto__`, `constructor`, and `prototype` segments across patch, store, and schema paths; switched property lookups to `Object.hasOwn()`; validated `data-<slot>-keyed` attribute names and SSR `HtmlNode` tags/attributes to prevent stored XSS.
+- **Lowercase document names & case-insensitive `members` checks (`src/core/json-patch.ts`, `src/core/fs-atomic.ts`, `src/core/doc-access.ts`, `src/core/auth.ts`):** Restricted `VALID_DOC_NAME` to lowercase `/^[a-z0-9_-]+$/`, added a boot-time mixed-case file check, and compared reserved `members` checks case-insensitively.
+- **`/mcp` CSRF, content-type, body limits & session lifecycle (`src/core/mcp-sessions.ts`, `src/core/proxy.ts`, `src/core/auth-routes.ts`):** Enforced same-origin checks (`403`) on `POST`/`GET`/`DELETE /mcp`, `Content-Type: application/json` (`415`) on `POST /mcp` and `POST /auth/action`, 1 MB JSON body limits (`413`), 256-session cap with 30-minute idle eviction, and `404` on unknown `Mcp-Session-Id`.
+- **Default-deny capability holders & strict rule evaluation (`src/core/access.ts`, `src/core/rules-eval.ts`, `src/core/rules-checks.ts`, `src/core/affordances.ts`, `src/core/doc-access.ts`):** Denied capability actors (`holder`) outside their matched item unless explicitly granted; blocked whole-item `add` overwrites and whole-item `replace` on protected collections; enforced `field.write` on optional fields and initial `moves` state on `add`; gated undeclared `create_document` to BDFL and blocked pre-populated rule collections on create; closed `test` read oracles, `NumericEffect` field-edit minting, and `copy`/`move` bypasses; enforced `canRead` before returning patched docs; inherited `deps` read rules on plain views; propagated `viewerScoped` transitively; filtered built-in `activity` view by viewer read access.
+- **HTTP headers, proxy IP, cookies, and `ROOT_TOKEN` isolation (`src/core/proxy.ts`, `src/core/server.ts`, `src/core/ops.ts`, `src/core/crypto.ts`, `src/core/presence.ts`, `src/server.ts`):** Added `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `HSTS`, and `CSP`; randomized internal `/_shell` bundle path; switched `resolveClientIp` to rightmost `X-Forwarded-For` token; added rate limiting on `POST /auth/action`; guarded `decodeURIComponent` in `parseCookie`; removed plaintext `ROOT_TOKEN` from presence projections and boot logs.
+
+### Fixed
+- **Live WS, MCP presence, nested DOM patches & store queues (`src/core/ws-hub.ts`, `src/core/client/dom-patch.ts`, `src/core/store.ts`, `src/core/affordances.ts`):** Wired merged WS + MCP presence into `wsHub`; capped WS subscriptions per socket (64); closed subscribe/publish rev races and stale projected reconnects; added incremental Light DOM patching for nested arrays and depth >= 4 pointers; serialized `store.create()` and guarded cold `store.get()` cache writes; fixed `move.from: "*"` wildcard matching.
+- **Packaging & starter polish (`compose.yaml`, `src/app/client.ts`, `skills/patchwork/SKILL.md`, `jsr.json`, `.dockerignore`):** Passed `PATCHWORK_ALLOW_OPEN` in `compose.yaml`, fixed `doc-error` toast reading `detail.message`, fixed `SKILL.md` schema example to pass `validateSchemas()`, included `package.json` in `jsr.json`, and excluded tests and review notes in `.dockerignore`.
+- **Security regression suite (`src/core/security.test.ts`):** Added targeted end-to-end regression tests covering prototype pollution, XSS, case bypass, `/mcp` CSRF/limits, capability isolation, rule-engine bypasses, view scoping, proxy IP/cookies/headers, live MCP presence over `/ws`, nested DOM patching, and `SKILL.md` schema validation.
+
 ## [0.15.0] - 2026-12-02
 
 ### Added

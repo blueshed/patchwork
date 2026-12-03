@@ -1,8 +1,11 @@
+import { isValidAttrName } from "./client/dom-attrs.ts";
 import {
   applyPatchToElement,
   type DomElementLike,
 } from "./client/dom-patch.ts";
 import { isRecord } from "./json-patch.ts";
+
+const SAFE_TAG_RE = /^[a-z][a-z0-9-]*$/i;
 
 export function escapeHtml(value: string): string {
   return value
@@ -68,10 +71,10 @@ class HtmlNode implements DomElementLike {
   };
 
   constructor(tagName: string, initialAttrs?: Iterable<[string, string]>) {
-    this.tagName = tagName;
+    this.tagName = SAFE_TAG_RE.test(tagName) ? tagName : "div";
     if (initialAttrs) {
       for (const [name, value] of initialAttrs) {
-        this.attrs.set(name, value);
+        if (isValidAttrName(name)) this.attrs.set(name, value);
       }
     }
   }
@@ -81,6 +84,7 @@ class HtmlNode implements DomElementLike {
   }
 
   setAttribute(name: string, value: string): void {
+    if (!isValidAttrName(name)) return;
     this.attrs.set(name, value);
   }
 
@@ -125,8 +129,10 @@ class HtmlNode implements DomElementLike {
   }
 
   toOuterHtml(): string {
-    let html = `<${this.tagName}`;
+    const tag = SAFE_TAG_RE.test(this.tagName) ? this.tagName : "div";
+    let html = `<${tag}`;
     for (const [name, value] of this.attrs) {
+      if (!isValidAttrName(name)) continue;
       html += value === "" ? ` ${name}` : ` ${name}="${escapeHtml(value)}"`;
     }
     const inner =
@@ -135,7 +141,7 @@ class HtmlNode implements DomElementLike {
         : this.textContent !== null
           ? escapeHtml(this.textContent)
           : "";
-    return `${html}>${inner}</${this.tagName}>`;
+    return `${html}>${inner}</${tag}>`;
   }
 }
 
@@ -200,6 +206,7 @@ export function renderDocumentsHtml(
           }
         }
         for (const [name, value] of node.attrs) {
+          if (!isValidAttrName(name)) continue;
           if (el.getAttribute(name) !== value) {
             el.setAttribute(name, value);
           }

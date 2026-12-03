@@ -21,6 +21,7 @@ export interface ActivityEntry {
 export interface ActivityLogOptions {
   maxEntries?: number;
   maxLogLines?: number;
+  canViewEntry?: (entry: ActivityEntry, actor: Actor | null, roles?: ReadonlySet<string>) => boolean;
 }
 
 export interface ActivityLog {
@@ -87,10 +88,15 @@ export function createActivityLog(dataDir: string, options: ActivityLogOptions =
   const view: ViewDefinition = {
     name: ACTIVITY_DOC,
     deps: [],
-    compute: () => ({
-      count: entries.length,
-      entries: [...entries],
-    }),
+    read: "all",
+    viewerScoped: true,
+    compute: (_deps, _params, ctx) => {
+      const visible =
+        ctx?.authEnabled && options.canViewEntry
+          ? entries.filter((e) => options.canViewEntry!(e, ctx.actor ?? null, ctx.roles))
+          : [...entries];
+      return { count: visible.length, entries: visible };
+    },
   };
 
   async function persistLine(line: string): Promise<void> {

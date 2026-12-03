@@ -77,6 +77,7 @@ export function pruneRevokedNotes(
 
 export interface ShellLoader {
   readonly needsBundleRoute: boolean;
+  readonly bundlePath: string;
   load(req: Request, srv: { url: URL }): Promise<Response>;
 }
 
@@ -89,6 +90,7 @@ export function createShellLoader(html: HtmlShellSource, development: boolean): 
   if (typeof html === "string") {
     return {
       needsBundleRoute: false,
+      bundlePath: "/_shell",
       load: async () =>
         new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } }),
     };
@@ -96,9 +98,11 @@ export function createShellLoader(html: HtmlShellSource, development: boolean): 
   if (typeof html === "function") {
     return {
       needsBundleRoute: false,
+      bundlePath: "/_shell",
       load: async (req) => html(req),
     };
   }
+  const bundlePath = `/_shell-${crypto.randomUUID().slice(0, 12)}`;
 
   let cached: { body: string; contentType: string; status: number } | null = null;
   let inflight: Promise<{ body: string; contentType: string; status: number }> | null = null;
@@ -108,7 +112,7 @@ export function createShellLoader(html: HtmlShellSource, development: boolean): 
     contentType: string;
     status: number;
   }> {
-    const res = await fetch(new URL("/_shell", srv.url));
+    const res = await fetch(new URL(bundlePath, srv.url));
     const body = await res.text();
     return {
       body,
@@ -119,6 +123,7 @@ export function createShellLoader(html: HtmlShellSource, development: boolean): 
 
   return {
     needsBundleRoute: true,
+    bundlePath,
     async load(_req, srv) {
       if (development) {
         return fetch(new URL("/_shell", srv.url));

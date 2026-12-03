@@ -1,5 +1,5 @@
 import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
-import { isRecord, VALID_DOC_NAME } from "./json-patch.ts";
+import { isForbiddenKey, isRecord, VALID_DOC_NAME } from "./json-patch.ts";
 import type {
   DocumentSchema,
   DocumentSchemas,
@@ -73,7 +73,7 @@ export function validateItemObject(
   if (!isRecord(item)) throw new Error(`Item at "${basePath}" must be an object`);
   const nestedSchemas = nested ?? {};
   for (const key of Object.keys(item)) {
-    if (!(key in fields) && !(key in nestedSchemas)) {
+    if (isForbiddenKey(key) || (!Object.hasOwn(fields, key) && !Object.hasOwn(nestedSchemas, key))) {
       throw new Error(`Path "${basePath}/${key}" is not declared in schema`);
     }
   }
@@ -103,7 +103,7 @@ export function validateDocumentWithSchema(docName: string, schema: DocumentSche
   const collections = schema.collections ?? {};
 
   for (const key of Object.keys(value)) {
-    if (!(key in fields) && !(key in collections)) {
+    if (isForbiddenKey(key) || (!Object.hasOwn(fields, key) && !Object.hasOwn(collections, key))) {
       throw new Error(`Path "/${key}" is not declared in schema for "${docName}"`);
     }
   }
@@ -124,7 +124,7 @@ export function validateDocumentWithSchema(docName: string, schema: DocumentSche
     } else {
       if (!isRecord(val)) throw new Error(`Collection "/${key}" in "${docName}" must be an object keyed by id`);
       for (const [itemId, item] of Object.entries(val)) {
-        if (!itemId.trim()) throw new Error(`Collection "/${key}" contains an empty id`);
+        if (!itemId.trim() || isForbiddenKey(itemId)) throw new Error(`Collection "/${key}" contains an invalid id "${itemId}"`);
         validateItemObject(`/${key}/${itemId}`, col.fields, item, col.nested);
       }
     }
@@ -172,6 +172,7 @@ function checkFieldDefinition(
       }
     }
   }
+  assertPartyFieldsExist(field.read, siblings, ctx);
   assertPartyFieldsExist(field.write, siblings, ctx);
   if (field.editableWhen) {
     const keys = "where" in field.editableWhen ? Object.keys(field.editableWhen.where) : [field.editableWhen.field];

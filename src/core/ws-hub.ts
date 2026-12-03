@@ -1,6 +1,7 @@
 import {
   collectPresence,
   hashesEqual,
+  isMembersDoc,
   MEMBERS_DOC,
   projectMembersForActor,
   type Actor,
@@ -30,6 +31,7 @@ export interface WsHubOptions {
   sealKey: Buffer | null;
   getMembersDoc: () => Promise<MembersDocument>;
   access: DocAccess;
+  getPresence?: () => PresenceSnapshot;
 }
 
 const topicFor = (doc: string) => `doc:${doc}`;
@@ -48,13 +50,10 @@ export function createWsHub(options: WsHubOptions) {
   const serverEpoch = crypto.randomUUID().slice(0, 12);
   let membersViewRev = 0;
 
-  const getPresence = (): PresenceSnapshot =>
-    collectPresence(Array.from(activeSockets, (ws) => ws.data.actor));
+  const localPresence = (): PresenceSnapshot => collectPresence(Array.from(activeSockets, (ws) => ws.data.actor));
+  const getPresence = (): PresenceSnapshot => (options.getPresence ? options.getPresence() : localPresence());
 
-  function enqueueSocket(
-    ws: Bun.ServerWebSocket<WsData>,
-    fn: () => Promise<void> | void,
-  ): Promise<void> {
+  function enqueueSocket(ws: Bun.ServerWebSocket<WsData>, fn: () => Promise<void> | void): Promise<void> {
     const prev = socketQueues.get(ws) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
@@ -66,12 +65,7 @@ export function createWsHub(options: WsHubOptions) {
     return next;
   }
 
-  function sendPatch(
-    ws: Bun.ServerWebSocket<WsData>,
-    doc: string,
-    rev: number,
-    patch: JsonPatchOperation[],
-  ): void {
+  function sendPatch(ws: Bun.ServerWebSocket<WsData>, doc: string, rev: number, patch: JsonPatchOperation[]): void {
     ws.send(JSON.stringify({ type: "patch", doc, rev, epoch: serverEpoch, patch }));
   }
 
@@ -262,7 +256,10 @@ export function createWsHub(options: WsHubOptions) {
         await enqueueSocket(ws, async () => {
           try {
             const target = parseDocTarget(doc);
-            if (target.name === MEMBERS_DOC) {
+            const alreadySub = isMembersDoc(target.name) ? ws.data.subscribedMembers : ws.data.sharedDocs.has(doc) || ws.data.projectedDocs.has(doc);
+            const subCount = ws.data.sharedDocs.size + ws.data.projectedDocs.size + (ws.data.subscribedMembers ? 1 : 0);
+            if (!alreadySub && subCount >= 64) { sendError(ws, "Too many subscriptions", doc); return; }
+            if (isMembersDoc(target.name)) {
               if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
               const currentRev = membersViewRev;
               const projected = projectMembersForActor(
@@ -280,19 +277,25 @@ export function createWsHub(options: WsHubOptions) {
               return;
             }
 
-            const current = await access.readDocument(ws.data.actor, doc);
+            const projected = access.needsPerSocketProjection(doc);
+            const revBefore = store.getRevision(target.name);
+            let current = await access.readDocument(ws.data.actor, doc);
             if (!activeSockets.has(ws)) return;
-            const currentRev = store.getRevision(target.name);
 
-            if (access.needsPerSocketProjection(doc)) {
+            if (projected) {
               ws.data.projectedDocs.set(doc, { baseName: target.name, lastValue: current });
-              if (clientHasCurrentRev(parsed, currentRev)) return;
-              sendPatch(ws, doc, currentRev, [{ op: "replace", path: "", value: current }]);
+              sendPatch(ws, doc, store.getRevision(target.name), [{ op: "replace", path: "", value: current }]);
               return;
             }
 
             ws.data.sharedDocs.add(doc);
             ws.subscribe(topicFor(doc));
+            let currentRev = store.getRevision(target.name);
+            if (currentRev !== revBefore) {
+              current = await access.readDocument(ws.data.actor, doc);
+              if (!activeSockets.has(ws)) return;
+              currentRev = store.getRevision(target.name);
+            }
             if (clientHasCurrentRev(parsed, currentRev)) return;
             sendPatch(ws, doc, currentRev, [{ op: "replace", path: "", value: current }]);
           } catch (error) {
@@ -304,7 +307,7 @@ export function createWsHub(options: WsHubOptions) {
 
       case "unsubscribe": {
         await enqueueSocket(ws, () => {
-          if (doc === MEMBERS_DOC) {
+          if (isMembersDoc(doc)) {
             ws.data.subscribedMembers = false;
             ws.data.lastMembersView = undefined;
           } else if (ws.data.projectedDocs.has(doc)) {
@@ -341,7 +344,7 @@ export function createWsHub(options: WsHubOptions) {
 
   function attachStore(publish: (topic: string, data: string) => void): void {
     store.subscribe((doc, patch, _value, rev) => {
-      if (doc === MEMBERS_DOC) {
+      if (isMembersDoc(doc)) {
         membersViewRev += 1;
         broadcastMembersView();
         revalidateSubscriptionsOnRoleChange();
@@ -380,7 +383,7 @@ export function createWsHub(options: WsHubOptions) {
     open,
     close,
     message,
-    collectPresence: getPresence,
+    collectPresence: localPresence,
     broadcastMembersPresence: () => { membersViewRev += 1; broadcastMembersView(); },
     getMembersViewRev: () => membersViewRev,
     getServerEpoch: () => serverEpoch,

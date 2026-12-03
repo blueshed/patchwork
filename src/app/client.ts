@@ -38,6 +38,6 @@ document.addEventListener("app-toast", (event) => {
 });
 
 document.addEventListener("doc-error", (event) => {
-  const { error } = (event as CustomEvent<{ doc?: string; error: string }>).detail;
-  showToast(error, { variant: "danger" });
+  const { message } = (event as CustomEvent<{ doc?: string; message: string }>).detail;
+  showToast(message, { variant: "danger" });
 });

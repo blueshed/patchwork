@@ -13,3 +13,7 @@ data/*.sqlite
 data/*.sqlite-wal
 data/*.sqlite-shm
 src/server.test.ts
+src/**/*.test.ts
+src/core/test-harness.ts
+review
+todo.jsonl

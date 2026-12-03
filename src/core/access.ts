@@ -71,7 +71,7 @@ export function matchesAccessRule(
   actor: Actor | null,
   ctx: AccessContext = {},
 ): boolean {
-  if (!rule) return true;
+  if (!rule) return !isCapabilityActor(actor);
   if (rule === "public") return true;
   if (!actor) return false;
 
@@ -98,7 +98,7 @@ export function matchesAccessRule(
 
   if ("party" in rule) {
     if (isCap || !ctx.item) return false;
-    const partyVal = ctx.item[rule.party];
+    const partyVal = Object.hasOwn(ctx.item, rule.party) ? ctx.item[rule.party] : undefined;
     return typeof partyVal === "string" && partyVal === actor.memberId;
   }
 
@@ -114,7 +114,7 @@ function getRoleSourceEntries(
   source: RolesSource | undefined,
 ): Array<[string, Record<string, unknown>]> {
   if (!source || !isRecord(rolesDoc)) return [];
-  const colVal = rolesDoc[source.collection];
+  const colVal = Object.hasOwn(rolesDoc, source.collection) ? rolesDoc[source.collection] : undefined;
   if (Array.isArray(colVal)) {
     return colVal.filter(isRecord).map((v, i) => [String(i), v]);
   }
@@ -201,15 +201,15 @@ export function resolveCapabilityActor(
   const codeHash = hashToken(trimmed);
 
   for (const [docName, schema] of Object.entries(schemas)) {
-    const doc = docs[docName];
+    const doc = Object.hasOwn(docs, docName) ? docs[docName] : undefined;
     if (!isRecord(doc) || !schema.collections) continue;
     for (const [colName, col] of Object.entries(schema.collections)) {
       if (!col.capabilityField) continue;
-      const colVal = doc[colName];
+      const colVal = Object.hasOwn(doc, colName) ? doc[colName] : undefined;
       if (!isRecord(colVal)) continue;
       for (const [itemId, item] of Object.entries(colVal)) {
         if (!isRecord(item)) continue;
-        const raw = item[col.capabilityField];
+        const raw = Object.hasOwn(item, col.capabilityField) ? item[col.capabilityField] : undefined;
         if (typeof raw === "string" && raw && hashesEqual(hashToken(raw), codeHash)) {
           return {
             memberId: `holder:${docName}:${itemId}`,

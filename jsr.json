@@ -1,6 +1,6 @@
 {
   "name": "@blueshed/patchwork",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "license": "MIT",
   "exports": {
     ".": "./src/core/index.ts",
@@ -14,6 +14,7 @@
     "include": [
       "src/core/**/*.ts",
       "skills/patchwork/SKILL.md",
+      "package.json",
       "LICENSE",
       "readme.md"
     ],

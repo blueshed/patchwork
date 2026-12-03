@@ -78,3 +78,22 @@ export function sweepOrphanTmpFiles(dataDir: string): number {
   }
   return removed;
 }
+
+/** Rejects existing mixed-case `.json` files in `dataDir` at boot to prevent case-insensitive FS aliasing. */
+export function assertLowercaseJsonFiles(dataDir: string): void {
+  let entries;
+  try {
+    entries = readdirSync(dataDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const stem = entry.name.slice(0, -5);
+    if (stem !== stem.toLowerCase()) {
+      throw new Error(
+        `Mixed-case document file "${entry.name}" in "${dataDir}" is not allowed; rename it to lowercase "${entry.name.toLowerCase()}"`,
+      );
+    }
+  }
+}

@@ -55,12 +55,9 @@ export function projectMembersForActor(
       (actor.isBdfl || m.id === actor.memberId || m.invitedBy === actor.memberId);
 
     let link = "";
-    if (canSeeLink) {
-      if (isBdfl) link = `/auth/${rootToken}`;
-      else if (m.tokenSealed) {
-        const unsealed = tryUnsealToken(m.tokenSealed, sealKey);
-        if (unsealed) link = `/auth/${unsealed}`;
-      }
+    if (canSeeLink && !isBdfl && m.tokenSealed) {
+      const unsealed = tryUnsealToken(m.tokenSealed, sealKey);
+      if (unsealed) link = `/auth/${unsealed}`;
     }
 
     const entry: Record<string, unknown> = {

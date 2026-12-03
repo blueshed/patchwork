@@ -1,4 +1,4 @@
-import { matchesAccessRule, type AccessContext } from "./access.ts";
+import { isCapabilityActor, matchesAccessRule, type AccessContext } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { isRecord } from "./json-patch.ts";
 import { isItemBlockedFromRemoval, matchesWhere } from "./rules-checks.ts";
@@ -21,7 +21,7 @@ export function matchesEditableWhen(
   item: Record<string, unknown>,
 ): boolean {
   if ("where" in rule) return matchesWhere(rule.where, item);
-  const current = item[rule.field];
+  const current = Object.hasOwn(item, rule.field) ? item[rule.field] : undefined;
   if (rule.equals !== undefined) return current === rule.equals;
   if (rule.in !== undefined) return rule.in.includes(current as string | number | boolean);
   return true;
@@ -29,7 +29,7 @@ export function matchesEditableWhen(
 
 export function moveMatchesFrom(from: string | string[], current: unknown): boolean {
   if (typeof current !== "string") return false;
-  return Array.isArray(from) ? from.includes(current) : from === current;
+  return Array.isArray(from) ? from.includes("*") || from.includes(current) : from === "*" || from === current;
 }
 
 export function schemaUsesAffordances(schema: DocumentSchema): boolean {
@@ -104,7 +104,7 @@ export function computeItemAffordances(
 
   const canRemove =
     col.allowRemove !== false &&
-    matchesAccessRule(col.remove ?? col.write ?? schema.write, actor, itemCtx) &&
+    matchesAccessRule(isCapabilityActor(actor) ? col.remove : (col.remove ?? col.write ?? schema.write), actor, itemCtx) &&
     !isItemBlockedFromRemoval(col, ctx.itemId ?? "", docs) &&
     canApplyNumericEffects(col, { kind: "remove" }, item, docs);
 
@@ -141,12 +141,15 @@ export function attachDocumentAffordances(
   const out: Record<string, unknown> = { ...doc };
   const collections = schema.collections ?? {};
 
+  const isCap = isCapabilityActor(actor);
   for (const [colName, col] of Object.entries(collections)) {
+    if (isCap && !Object.hasOwn(out, colName)) continue;
     const colCtx: AccessContext = { doc: docName, collection: colName, roles };
     if (col.add !== undefined || col.allowAdd === false || schema.affordances === true) {
       const addKey = `canAdd${capitalize(colName)}`;
-      if (!(addKey in (schema.fields ?? {})) && !(addKey in collections)) {
+      if (!Object.hasOwn(schema.fields ?? {}, addKey) && !Object.hasOwn(collections, addKey)) {
         out[addKey] =
+          !isCap &&
           col.allowAdd !== false &&
           matchesAccessRule(col.add ?? col.write ?? schema.write, actor, colCtx);
       }
@@ -166,13 +169,13 @@ export function attachDocumentAffordances(
       if (!isRecord(item)) return item;
       const aff = computeItemAffordances(schema, col, item, actor, { ...colCtx, itemId }, docs);
       const enriched: Record<string, unknown> = { ...item };
-      if (emitMoves && !("allowedMoves" in col.fields)) {
+      if (emitMoves && !Object.hasOwn(col.fields, "allowedMoves")) {
         enriched.allowedMoves = aff.allowedMoves.join(",");
       }
-      if (emitRemove && !("canRemove" in col.fields)) {
+      if (emitRemove && !Object.hasOwn(col.fields, "canRemove")) {
         enriched.canRemove = aff.canRemove;
       }
-      if (emitEditable && !("editableFields" in col.fields)) {
+      if (emitEditable && !Object.hasOwn(col.fields, "editableFields")) {
         enriched.editableFields = aff.editableFields.join(",");
       }
       return enriched;
@@ -190,4 +193,70 @@ export function attachDocumentAffordances(
   }
 
   return out;
+}
+
+export function schemaNeedsPerSocketProjection(schema: DocumentSchema | undefined): boolean {
+  if (!schema) return false;
+  if (schemaUsesAffordances(schema)) return true;
+  return Object.values(schema.collections ?? {}).some((col) => Boolean(col.readItem || col.capabilityField));
+}
+
+/**
+ * Projects a document for a specific viewer: strips rows hidden by `readItem` or
+ * capability scope, then attaches viewer-specific UI affordances when enabled.
+ */
+export function projectDocumentForActor(
+  docName: string,
+  schema: DocumentSchema | undefined,
+  doc: unknown,
+  actor: Actor | null,
+  roles?: ReadonlySet<string>,
+  docs?: Record<string, unknown>,
+): unknown {
+  if (!schema || !isRecord(doc)) return doc;
+  const isCap = isCapabilityActor(actor);
+  const collections = schema.collections ?? {};
+  const fields = schema.fields ?? {};
+  const filtered: Record<string, unknown> = isCap ? {} : { ...doc };
+
+  const docIsPublic = schema.read === "public";
+  if (isCap) {
+    for (const [key, val] of Object.entries(doc)) {
+      if (Object.hasOwn(collections, key)) continue;
+      if (docIsPublic) {
+        filtered[key] = val;
+      } else if (Object.hasOwn(fields, key) && fields[key]!.read) {
+        if (matchesAccessRule(fields[key]!.read, actor, { doc: docName, roles, item: doc })) {
+          filtered[key] = val;
+        }
+      }
+    }
+  }
+
+  for (const [colName, col] of Object.entries(collections)) {
+    const rawCol = Object.hasOwn(doc, colName) ? doc[colName] : undefined;
+    const capMatchesCol = actor?.capability?.doc === docName && actor.capability.collection === colName;
+    if (!col.readItem && !capMatchesCol) { if (isCap && docIsPublic && rawCol !== undefined) filtered[colName] = rawCol; continue; }
+
+    const allowRow = (itemId: string, item: unknown): boolean => {
+      if (!isRecord(item)) return false;
+      if (col.readItem) {
+        return matchesAccessRule(col.readItem, actor, { doc: docName, collection: colName, itemId, item, roles });
+      }
+      return capMatchesCol && actor?.capability?.itemId === itemId;
+    };
+
+    if (col.kind === "keyed" && isRecord(rawCol)) {
+      const nextCol: Record<string, unknown> = {};
+      for (const [itemId, item] of Object.entries(rawCol)) {
+        if (allowRow(itemId, item)) nextCol[itemId] = item;
+      }
+      if (!isCap || capMatchesCol || Object.keys(nextCol).length > 0) filtered[colName] = nextCol;
+    } else if (col.kind === "array" && Array.isArray(rawCol)) {
+      const nextArr = rawCol.filter((item, idx) => allowRow(String(idx), item));
+      if (!isCap || capMatchesCol || nextArr.length > 0) filtered[colName] = nextArr;
+    }
+  }
+
+  return attachDocumentAffordances(docName, schema, filtered, actor, roles, docs);
 }

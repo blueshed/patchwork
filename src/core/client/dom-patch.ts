@@ -1,4 +1,5 @@
 import {
+  encodePointerSegment,
   isRecord,
   parseArrayIndex,
   parsePointer,
@@ -7,6 +8,7 @@ import {
 import {
   isReservedAttribute,
   isSafeAttrName,
+  keyedMarkerAttr,
   parseDocRef,
   resolveItemTag,
   setJsonAttribute,
@@ -23,17 +25,14 @@ export {
   type DomElementLike,
 } from "./dom-attrs.ts";
 
-function keyedMarkerAttr(slotName: string): string {
-  return `data-${toKebabCase(slotName)}-keyed`;
-}
-
 function isKeyedSlot(
   root: DomElementLike,
   slotName: string,
   items: DomElementLike[],
   keyOrIndex: string,
 ): boolean {
-  if (root.getAttribute(keyedMarkerAttr(slotName)) !== null) return true;
+  const marker = keyedMarkerAttr(slotName);
+  if (marker && root.getAttribute(marker) !== null) return true;
   if (items.some((c) => c.getAttribute("data-key") !== null)) return true;
   return keyOrIndex !== "-" && !/^(?:0|[1-9][0-9]*)$/.test(keyOrIndex);
 }
@@ -160,7 +159,8 @@ function createItemElement(
 }
 
 function syncSlotArray(root: DomElementLike, slotName: string, values: unknown[]): void {
-  root.removeAttribute(keyedMarkerAttr(slotName));
+  const marker = keyedMarkerAttr(slotName);
+  if (marker) root.removeAttribute(marker);
   const existing = getSlotChildren(root, slotName);
 
   for (let i = 0; i < values.length; i++) {
@@ -185,7 +185,8 @@ function syncSlotArray(root: DomElementLike, slotName: string, values: unknown[]
 }
 
 function syncSlotMap(root: DomElementLike, slotName: string, map: Record<string, unknown>): void {
-  root.setAttribute(keyedMarkerAttr(slotName), "");
+  const marker = keyedMarkerAttr(slotName);
+  if (marker) root.setAttribute(marker, "");
   const byKey = new Map<string, DomElementLike>();
   for (const child of getSlotChildren(root, slotName)) {
     const k = child.getAttribute("data-key");
@@ -363,7 +364,7 @@ function applySingleOp(root: DomElementLike, op: JsonPatchOperation): void {
     return;
   }
 
-  if (segments.length === 3) {
+  if (segments.length >= 3) {
     const [slotName, keySeg, field] = segments as [string, string, string];
     const items = getSlotChildren(root, slotName);
     const keyed = isKeyedSlot(root, slotName, items, keySeg);
@@ -372,8 +373,15 @@ function applySingleOp(root: DomElementLike, op: JsonPatchOperation): void {
       : items[parseArrayIndex(keySeg, items.length, false)];
     if (!target) return;
 
+    if (segments.length > 3) {
+      const subPath = "/" + segments.slice(2).map(encodePointerSegment).join("/");
+      applySingleOp(target, { ...op, path: subPath } as JsonPatchOperation);
+      return;
+    }
+
     if (op.op === "add" || op.op === "replace") {
-      setJsonAttribute(target, field, op.value);
+      if (Array.isArray(op.value)) syncSlotArray(target, field, op.value);
+      else setJsonAttribute(target, field, op.value);
       if (keyed && field === "order") insertByOrder(root, slotName, target);
     } else if (op.op === "remove") {
       if (field === "ref") {
@@ -381,6 +389,7 @@ function applySingleOp(root: DomElementLike, op: JsonPatchOperation): void {
         target.removeAttribute("data-rev");
         target.removeAttribute("data-epoch");
       }
+      for (const child of getSlotChildren(target, field)) child.remove();
       target.removeAttribute(toKebabCase(field));
     }
   }

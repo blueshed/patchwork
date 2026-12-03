@@ -94,7 +94,8 @@ export function parseCookie(cookieHeader: string | null, name: string): string |
     if (eq === -1) continue;
     if (part.slice(0, eq).trim() === name) {
       const value = part.slice(eq + 1).trim();
-      return value ? decodeURIComponent(value) : null;
+      if (!value) return null;
+      try { return decodeURIComponent(value); } catch { return null; }
     }
   }
   return null;

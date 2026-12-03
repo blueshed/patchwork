@@ -29,7 +29,7 @@ if (import.meta.main) {
   console.log(`Server running at ${server.url}`);
   console.log(`MCP endpoint at ${new URL("/mcp", server.url)}`);
   if (rootToken) {
-    console.log(`BDFL link: ${new URL(`/auth/${rootToken}`, server.url)}`);
+    console.log(`Auth enabled (sign in via ${server.url.origin}/auth/<ROOT_TOKEN>)`);
   } else {
     console.log("Auth disabled (set ROOT_TOKEN to enable link sign-in)");
   }

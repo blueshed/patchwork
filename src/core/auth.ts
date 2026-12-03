@@ -22,6 +22,10 @@ export { DEFAULT_REVOKED_NOTE_TTL_MS, MAX_REVOKED_NOTES, pruneRevokedNotes } fro
 export { collectPresence, projectMembersForActor, type PresenceSnapshot } from "./presence.ts";
 
 export const MEMBERS_DOC = "members";
+
+export function isMembersDoc(name: string): boolean {
+  return name.toLowerCase() === MEMBERS_DOC;
+}
 export const MAX_AGENT_LINKS = 10;
 
 export interface MemberRecord {
@@ -158,13 +162,12 @@ export function authorizeWrite(
 
   if (isCapabilityActor(actor)) {
     if (intent.kind !== "doc-patch") throw new Error("Capability link cannot perform this action");
-    if (intent.doc === MEMBERS_DOC) throw new Error("Group membership must be updated through member actions");
+    if (isMembersDoc(intent.doc)) throw new Error("Group membership must be updated through member actions");
+    if (actor.capability?.doc !== intent.doc) {
+      throw new Error(`Write access denied for "${intent.doc}"`);
+    }
     const writeRule = policies?.[intent.doc]?.write;
-    if (writeRule) {
-      if (!matchesAccessRule(writeRule, actor, { doc: intent.doc, ...ctx })) {
-        throw new Error(`Write access denied for "${intent.doc}"`);
-      }
-    } else if (actor.capability?.doc !== intent.doc) {
+    if (writeRule && !matchesAccessRule(writeRule, actor, { doc: intent.doc, ...ctx })) {
       throw new Error(`Write access denied for "${intent.doc}"`);
     }
     return;
@@ -183,11 +186,16 @@ export function authorizeWrite(
   }
 
   if (intent.kind === "doc-create" || intent.kind === "doc-patch") {
-    if (intent.doc === MEMBERS_DOC) {
+    if (isMembersDoc(intent.doc)) {
       if (actor.isAgent) throw new Error("Agent links cannot change the group");
       throw new Error("Group membership must be updated through member actions");
     }
-    if (!matchesAccessRule(policies?.[intent.doc]?.write, actor, { doc: intent.doc, ...ctx })) {
+    const writeRule = policies?.[intent.doc]?.write;
+    if (intent.kind === "doc-create" && writeRule === undefined) {
+      if (!actorIsBdfl) throw new Error(`Create access denied for "${intent.doc}"`);
+      return;
+    }
+    if (!matchesAccessRule(writeRule, actor, { doc: intent.doc, ...ctx })) {
       throw new Error(`Write access denied for "${intent.doc}"`);
     }
     return;

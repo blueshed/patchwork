@@ -12,7 +12,7 @@ import {
 } from "./auth.ts";
 import { diffJson } from "./json-patch.ts";
 import { pruneRevokedNotes } from "./ops.ts";
-import { isSameOrigin, isSecureRequest, type ProxyConfig } from "./proxy.ts";
+import { isSameOrigin, isSecureRequest, readJsonWithLimit, type ProxyConfig } from "./proxy.ts";
 import type { RateLimiter } from "./rate-limit.ts";
 import { renderNotePage } from "./ssr.ts";
 import type { JsonDocumentStore } from "./store.ts";
@@ -83,9 +83,13 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
       );
     },
 
-    action: async (req: Request): Promise<Response> => {
+    action: async (req: Request, ip = "local"): Promise<Response> => {
       if (!isSameOrigin(req, proxyConfig)) {
         return Response.json({ error: "Cross-origin request blocked" }, { status: 403 });
+      }
+      const mediaType = req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        return Response.json({ error: "Content-Type must be application/json" }, { status: 415 });
       }
       if (!rootToken || !sealKey) {
         return Response.json(
@@ -93,18 +97,21 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
           { status: 404 },
         );
       }
+      if (rateLimiter.isLimited(ip)) {
+        return Response.json({ error: "Too many invalid authentication attempts" }, { status: 429 });
+      }
 
       const actor = await authenticateRequest(req);
       if (!actor) {
+        rateLimiter.recordFailure(ip);
         return Response.json({ error: "Authentication required" }, { status: 401 });
       }
 
-      let body: unknown;
-      try {
-        body = await req.json();
-      } catch {
-        return Response.json({ error: "Invalid JSON payload" }, { status: 400 });
+      const parsed = await readJsonWithLimit(req);
+      if (!parsed.ok) {
+        return Response.json({ error: parsed.message }, { status: parsed.status });
       }
+      const body = parsed.data;
 
       const action = parseGroupAction(body);
       if (!action) {
