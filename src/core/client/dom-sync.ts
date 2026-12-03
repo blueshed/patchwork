@@ -1,3 +1,4 @@
+import { renderClosedPage } from "./helpers.ts";
 import { isJsonPatch, isRecord, type JsonPatchOperation } from "../json-patch.ts";
 import { applyPatchToElement, type DomElementLike } from "./dom-patch.ts";
 
@@ -18,6 +19,13 @@ export interface DocRevokedEventDetail {
   reason: string;
 }
 
+export interface DocErrorEventDetail {
+  doc?: string;
+  message: string;
+}
+
+export type SyncState = "connecting" | "connected" | "reconnecting" | "offline";
+
 export interface AppToastDetail {
   message: string;
   icon?: string;
@@ -29,7 +37,12 @@ export interface DomSyncOptions {
   onError?: (message: string, doc?: string) => void;
   onRevoked?: (reason: string) => void;
   onDocRevoked?: (doc: string, reason: string) => void;
+  onStateChange?: (state: SyncState) => void;
   headers?: Record<string, string>;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
 }
 
 export type SyncTarget = Element | (DomElementLike & EventTarget);
@@ -38,6 +51,7 @@ export interface DomSyncClient {
   attach(element: SyncTarget, doc: string): void;
   detach(element: SyncTarget): void;
   sendPatch(doc: string, patch: JsonPatchOperation[]): void;
+  getState(): SyncState;
   close(): void;
 }
 
@@ -48,43 +62,74 @@ function readRev(el: SyncTarget): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function readEpoch(el: SyncTarget): string | undefined {
+  const raw = el.getAttribute("data-epoch");
+  return raw && raw.trim() ? raw.trim() : undefined;
+}
+
 export function createDomSyncClient(
   url: string,
   optionsOrOnError?: DomSyncOptions | ((message: string, doc?: string) => void),
 ): DomSyncClient {
   const opts: DomSyncOptions =
     typeof optionsOrOnError === "function" ? { onError: optionsOrOnError } : (optionsOrOnError ?? {});
-  const { onError, onRevoked, onDocRevoked, headers } = opts;
+  const {
+    onError,
+    onRevoked,
+    onDocRevoked,
+    onStateChange,
+    headers,
+    pingIntervalMs = 25_000,
+    pongTimeoutMs = 10_000,
+    reconnectBaseMs = 500,
+    reconnectMaxMs = 30_000,
+  } = opts;
 
   let socket: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let pongTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
   let closed = false;
+  let state: SyncState = "connecting";
+
+  const setState = (next: SyncState) => {
+    if (state === next) return;
+    state = next;
+    onStateChange?.(next);
+  };
 
   const elementsByDoc = new Map<string, Set<SyncTarget>>();
   const docByElement = new Map<SyncTarget, string>();
   const patchListeners = new Map<SyncTarget, (event: Event) => void>();
   const pendingPatches: Array<{ doc: string; patch: JsonPatchOperation[] }> = [];
 
+  const clearTimers = () => {
+    if (pingTimer !== null) { clearInterval(pingTimer); pingTimer = null; }
+    if (pongTimer !== null) { clearTimeout(pongTimer); pongTimer = null; }
+  };
+
   const sendJson = (message: unknown) => {
     if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
 
-  const commonRevFor = (doc: string): number | undefined => {
+  const commonSyncCursorFor = (doc: string): { rev?: number; epoch?: string } => {
     const targets = elementsByDoc.get(doc);
-    if (!targets || targets.size === 0) return undefined;
-    let shared: number | undefined;
+    if (!targets || targets.size === 0) return {};
+    let sharedRev: number | undefined;
+    let sharedEpoch: string | undefined;
     for (const el of targets) {
       const rev = readRev(el);
-      if (rev === undefined) return undefined;
-      if (shared === undefined) shared = rev;
-      else if (shared !== rev) return undefined;
+      const epoch = readEpoch(el);
+      if (rev === undefined || epoch === undefined) return {};
+      if (sharedRev === undefined) { sharedRev = rev; sharedEpoch = epoch; }
+      else if (sharedRev !== rev || sharedEpoch !== epoch) return {};
     }
-    return shared;
+    return { rev: sharedRev, epoch: sharedEpoch };
   };
 
-  const sendSubscribe = (doc: string, rev?: number) => {
-    sendJson(rev !== undefined ? { type: "subscribe", doc, rev } : { type: "subscribe", doc });
+  const sendSubscribe = (doc: string, rev?: number, epoch?: string) => {
+    sendJson(rev !== undefined && epoch ? { type: "subscribe", doc, rev, epoch } : { type: "subscribe", doc });
   };
 
   const sendPatch = (doc: string, patch: JsonPatchOperation[]) => {
@@ -114,13 +159,9 @@ export function createDomSyncClient(
   const attach = (element: SyncTarget, doc: string) => {
     if (docByElement.get(element) === doc) return;
     if (docByElement.has(element)) detach(element);
-
     docByElement.set(element, doc);
     let targets = elementsByDoc.get(doc);
-    if (!targets) {
-      targets = new Set();
-      elementsByDoc.set(doc, targets);
-    }
+    if (!targets) { targets = new Set(); elementsByDoc.set(doc, targets); }
     targets.add(element);
 
     const onPatch = (event: Event) => {
@@ -131,31 +172,47 @@ export function createDomSyncClient(
     };
     patchListeners.set(element, onPatch);
     element.addEventListener("doc-patch", onPatch);
-    sendSubscribe(doc, readRev(element));
+    sendSubscribe(doc, readRev(element), readEpoch(element));
   };
 
   const close = () => {
     closed = true;
+    setState("offline");
     for (const el of [...docByElement.keys()]) detach(el);
     if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (pingTimer !== null) { clearInterval(pingTimer); pingTimer = null; }
+    clearTimers();
     socket?.close();
     socket = null;
   };
 
   const connect = () => {
     if (closed) return;
+    setState(reconnectAttempt > 0 ? "reconnecting" : "connecting");
     const ws = headers
       ? new (WebSocket as unknown as new (u: string, o: { headers: Record<string, string> }) => WebSocket)(url, { headers })
       : new WebSocket(url);
     socket = ws;
 
     ws.addEventListener("open", () => {
-      if (pingTimer !== null) clearInterval(pingTimer);
-      pingTimer = setInterval(() => sendJson({ type: "ping" }), 25_000);
+      if (ws !== socket) return;
+      reconnectAttempt = 0;
+      setState("connected");
+      clearTimers();
+      pingTimer = setInterval(() => {
+        if (ws !== socket || ws.readyState !== WebSocket.OPEN) return;
+        sendJson({ type: "ping" });
+        if (pongTimer === null) {
+          pongTimer = setTimeout(() => {
+            pongTimer = null;
+            if (ws === socket) ws.close();
+          }, pongTimeoutMs);
+        }
+      }, pingIntervalMs);
+
       for (const doc of elementsByDoc.keys()) {
         if (ws.readyState !== WebSocket.OPEN) break;
-        sendSubscribe(doc, commonRevFor(doc));
+        const cursor = commonSyncCursorFor(doc);
+        sendSubscribe(doc, cursor.rev, cursor.epoch);
       }
       while (pendingPatches.length > 0 && ws.readyState === WebSocket.OPEN) {
         const next = pendingPatches.shift();
@@ -164,6 +221,8 @@ export function createDomSyncClient(
     });
 
     ws.addEventListener("message", (event) => {
+      if (ws !== socket) return;
+      if (pongTimer !== null) { clearTimeout(pongTimer); pongTimer = null; }
       if (typeof event.data !== "string") return;
       try {
         const payload: unknown = JSON.parse(event.data);
@@ -173,14 +232,14 @@ export function createDomSyncClient(
           const targets = elementsByDoc.get(payload.doc);
           if (!targets) return;
           const isSnapshot =
-            payload.patch.length === 1 &&
-            payload.patch[0]?.op === "replace" &&
-            payload.patch[0]?.path === "";
+            payload.patch.length === 1 && payload.patch[0]?.op === "replace" && payload.patch[0]?.path === "";
           const rev = typeof payload.rev === "number" ? String(payload.rev) : null;
+          const epoch = typeof payload.epoch === "string" ? payload.epoch : null;
 
           for (const el of [...targets]) {
             applyPatchToElement(el as unknown as DomElementLike, payload.patch);
             if (rev !== null) el.setAttribute("data-rev", rev);
+            if (epoch !== null) el.setAttribute("data-epoch", epoch);
             el.dispatchEvent(new CustomEvent<DocPatchedEventDetail>("doc-patched", {
               bubbles: false,
               detail: { doc: payload.doc, patch: payload.patch, isSnapshot },
@@ -191,6 +250,7 @@ export function createDomSyncClient(
           if (targets) {
             for (const el of [...targets]) {
               el.removeAttribute("data-rev");
+              el.removeAttribute("data-epoch");
               el.dispatchEvent(new CustomEvent<DocRevokedEventDetail>("doc-revoked", {
                 bubbles: false,
                 detail: { doc: payload.doc, reason: payload.reason },
@@ -206,8 +266,20 @@ export function createDomSyncClient(
           return;
         } else if (payload.type === "error" && typeof payload.error === "string") {
           const errDoc = typeof payload.doc === "string" ? payload.doc : undefined;
-          if (errDoc && payload.error.includes("Test operation failed") && elementsByDoc.has(errDoc)) {
-            sendSubscribe(errDoc);
+          if (errDoc) {
+            const targets = elementsByDoc.get(errDoc);
+            if (targets) {
+              for (const el of [...targets]) {
+                el.dispatchEvent(new CustomEvent<DocErrorEventDetail>("doc-error", {
+                  bubbles: true,
+                  composed: true,
+                  detail: { doc: errDoc, message: payload.error },
+                }));
+              }
+            }
+            if (payload.error.includes("Test operation failed") && elementsByDoc.has(errDoc)) {
+              sendSubscribe(errDoc);
+            }
           }
           onError?.(payload.error, errDoc);
         }
@@ -217,36 +289,25 @@ export function createDomSyncClient(
     });
 
     ws.addEventListener("close", (event) => {
-      if (pingTimer !== null) { clearInterval(pingTimer); pingTimer = null; }
-      if (event.code === 4001) { closed = true; return; }
-      if (!closed) reconnectTimer = setTimeout(connect, 1000);
+      if (ws !== socket) return;
+      clearTimers();
+      if (event.code === 4001) { closed = true; setState("offline"); return; }
+      if (!closed) {
+        setState("reconnecting");
+        const exp = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** reconnectAttempt);
+        reconnectAttempt += 1;
+        const delay = Math.round(exp * (0.5 + Math.random() * 0.5));
+        reconnectTimer = setTimeout(connect, delay);
+      }
     });
   };
 
   connect();
-  return { attach, detach, sendPatch, close };
+  onStateChange?.(state);
+  return { attach, detach, sendPatch, getState: () => state, close };
 }
 
-export function renderClosedPage(reason: string, newLink?: string): void {
-  const body = document.body;
-  body.innerHTML = "";
-  Object.assign(body.style, { margin: "0", minHeight: "100vh", display: "grid", placeItems: "center", padding: "1.5rem" });
-  const box = document.createElement("div");
-  box.setAttribute("data-session-closed", "");
-  Object.assign(box.style, { maxWidth: "32rem", textAlign: "center", fontFamily: "system-ui, -apple-system, sans-serif", lineHeight: "1.6" });
-  const msg = document.createElement("p");
-  msg.textContent = reason;
-  box.append(msg);
-  if (newLink) {
-    const linkRow = document.createElement("p");
-    const anchor = document.createElement("a");
-    anchor.href = newLink;
-    anchor.textContent = new URL(newLink, location.origin).toString();
-    linkRow.append("New sign-in link: ", anchor);
-    box.append(linkRow);
-  }
-  body.append(box);
-}
+export { renderClosedPage };
 
 export function observeDomDocuments(
   root: ParentNode = document,
@@ -258,6 +319,11 @@ export function observeDomDocuments(
   const tracked = new Set<Element>();
 
   const client = createDomSyncClient(url, {
+    onStateChange(nextState) {
+      if (typeof document !== "undefined" && document.documentElement) {
+        document.documentElement.setAttribute("data-sync-state", nextState);
+      }
+    },
     onError(message, doc) {
       console.error(doc ? `[${doc}] JSON Patch error:` : "JSON Patch error:", message);
       document.dispatchEvent(new CustomEvent<AppToastDetail>("app-toast", {
@@ -320,6 +386,7 @@ declare global {
     "doc-patch": CustomEvent<DocPatchEventDetail>;
     "doc-patched": CustomEvent<DocPatchedEventDetail>;
     "doc-revoked": CustomEvent<DocRevokedEventDetail>;
+    "doc-error": CustomEvent<DocErrorEventDetail>;
   }
   interface DocumentEventMap {
     "app-toast": CustomEvent<AppToastDetail>;

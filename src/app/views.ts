@@ -1,4 +1,9 @@
-import { isRecord, type DocumentSchemas, type ViewDefinition } from "patchwork";
+import {
+  isRecord,
+  type CollectionViewDefinition,
+  type DocumentSchemas,
+  type ViewDefinition,
+} from "patchwork";
 
 export const APP_SCHEMAS: DocumentSchemas = {
   welcome: {
@@ -48,39 +53,33 @@ export const APP_SCHEMAS: DocumentSchemas = {
   },
 };
 
-interface NormalizedItem {
-  id: string;
-  text: string;
-  done: boolean;
-  order: number;
-}
-
-function readChecklistItems(checklist: unknown): NormalizedItem[] {
-  if (!isRecord(checklist) || !isRecord(checklist.items)) return [];
-  return Object.entries(checklist.items)
-    .filter(([, value]) => isRecord(value))
-    .map(([id, value], idx) => {
-      const rec = value as Record<string, unknown>;
-      return {
-        id,
-        text: typeof rec.text === "string" ? rec.text : "",
-        done: rec.done === true,
-        order: typeof rec.order === "number" ? rec.order : idx + 1,
-      };
-    })
-    .sort((a, b) =>
-      a.order !== b.order ? a.order - b.order : a.id.localeCompare(b.id),
-    );
-}
+export const APP_COLLECTION_VIEWS: CollectionViewDefinition[] = [
+  {
+    name: "checklist-page",
+    from: "checklist",
+    collection: "items",
+    filterParams: { done: "done" },
+    searchFields: ["text"],
+    sortBy: { field: "order", direction: "asc" },
+    paginate: { defaultLimit: 25, maxLimit: 100 },
+    rollups: {
+      doneCount: { op: "count", where: { done: true } },
+      remainingCount: { op: "count", where: { done: false } },
+    },
+  },
+];
 
 export const APP_VIEWS: ViewDefinition[] = [
   {
     name: "summary",
     deps: ["welcome", "checklist"],
     compute({ welcome, checklist }) {
-      const items = readChecklistItems(checklist);
-      const done = items.filter((item) => item.done).length;
-      const total = items.length;
+      const rawItems =
+        isRecord(checklist) && isRecord(checklist.items)
+          ? Object.values(checklist.items).filter(isRecord)
+          : [];
+      const done = rawItems.filter((item) => item.done === true).length;
+      const total = rawItems.length;
       const toastCount =
         isRecord(welcome) && typeof welcome.toastCount === "number"
           ? welcome.toastCount
@@ -97,43 +96,6 @@ export const APP_VIEWS: ViewDefinition[] = [
         remaining: total - done,
         allDone: total > 0 && done === total,
         toastCount,
-      };
-    },
-  },
-  {
-    name: "checklist-page",
-    deps: ["checklist"],
-    parameterized: true,
-    compute({ checklist }, params) {
-      const allItems = readChecklistItems(checklist);
-      const q = (params.get("q") ?? "").trim().toLowerCase();
-      const doneFilter = params.get("done");
-      const filtered = allItems.filter((item) => {
-        if (doneFilter === "true" && !item.done) return false;
-        if (doneFilter === "false" && item.done) return false;
-        if (q && !item.text.toLowerCase().includes(q)) return false;
-        return true;
-      });
-
-      const rawLimit = Number(params.get("limit") ?? 25);
-      const limit = Number.isInteger(rawLimit)
-        ? Math.min(Math.max(rawLimit, 1), 100)
-        : 25;
-      const total = filtered.length;
-      const totalPages = Math.max(1, Math.ceil(total / limit));
-      const rawPage = Number(params.get("page") ?? 1);
-      const page = Number.isInteger(rawPage)
-        ? Math.min(Math.max(rawPage, 1), totalPages)
-        : 1;
-      const offset = (page - 1) * limit;
-
-      return {
-        page,
-        limit,
-        total,
-        totalPages,
-        q,
-        items: filtered.slice(offset, offset + limit),
       };
     },
   },

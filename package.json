@@ -1,21 +1,37 @@
 {
   "name": "patchwork",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Framework-free live multiplayer web runtime built with Bun, Light DOM state, RFC 6902 JSON Patch, link auth, and MCP.",
   "license": "MIT",
+  "homepage": "https://github.com/blueshed/patchwork",
+  "bugs": "https://github.com/blueshed/patchwork/issues",
   "repository": "github:blueshed/patchwork",
+  "keywords": [
+    "bun",
+    "web-components",
+    "light-dom",
+    "json-patch",
+    "realtime",
+    "websocket",
+    "mcp",
+    "multiplayer"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/core/index.ts",
     "./client": "./src/core/client/index.ts",
+    "./client/icons": "./src/core/client/icons.ts",
     "./client/members-card": "./src/core/client/members-card.ts",
-    "./mcp": "./src/core/mcp.ts"
+    "./mcp": "./src/core/mcp.ts",
+    "./test": "./src/core/test-harness.ts"
   },
   "bin": {
     "patchwork-mcp": "./src/core/mcp-bin.ts"
   },
   "files": [
     "src/core",
+    "!src/core/**/*.test.ts",
+    "skills/patchwork",
     "LICENSE",
     "readme.md"
   ],
@@ -27,7 +43,7 @@
     "test": "bun test"
   },
   "bun-create": {
-    "preinstall": "bun -e 'import { readdirSync, rmSync } from \"node:fs\"; import { basename } from \"node:path\"; for (const f of readdirSync(\".\")) if (f === \".env\" || (f.startsWith(\".env.\") && f !== \".env.example\")) rmSync(f, { force: true }); for (const p of [\"data/members.json\", \"data/activity.jsonl\", \"src/core\", \"bun.lock\", \"todo.jsonl\", \"changelog.md\"]) rmSync(p, { recursive: true, force: true }); const pkg = await Bun.file(\"package.json\").json(); pkg.name = basename(process.cwd()); pkg.version = \"0.1.0\"; pkg.private = true; delete pkg.exports; delete pkg.bin; delete pkg.files; pkg.scripts.mcp = \"patchwork-mcp\"; pkg.dependencies = { ...pkg.dependencies, patchwork: \"github:blueshed/patchwork\" }; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
+    "preinstall": "bun -e 'import { readdirSync, rmSync } from \"node:fs\"; import { basename } from \"node:path\"; for (const f of readdirSync(\".\")) if (f === \".env\" || (f.startsWith(\".env.\") && f !== \".env.example\")) rmSync(f, { force: true }); for (const p of [\"data/members.json\", \"data/activity.jsonl\", \"src/core\", \"skills/system\", \"bun.lock\", \"todo.jsonl\", \"changelog.md\", \"jsr.json\"]) rmSync(p, { recursive: true, force: true }); const pkg = await Bun.file(\"package.json\").json(); const tag = \"v\" + pkg.version; pkg.name = basename(process.cwd()); pkg.version = \"0.1.0\"; pkg.private = true; delete pkg.exports; delete pkg.bin; delete pkg.files; delete pkg.keywords; delete pkg.homepage; delete pkg.bugs; pkg.scripts.mcp = \"patchwork-mcp\"; pkg.dependencies = { ...pkg.dependencies, patchwork: \"github:blueshed/patchwork#\" + tag }; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
     "postinstall": "bun -e 'const pkg = await Bun.file(\"package.json\").json(); delete pkg[\"bun-create\"]; await Bun.write(\"package.json\", JSON.stringify(pkg, null, 2) + \"\\n\");'",
     "start": "bun run dev"
   },

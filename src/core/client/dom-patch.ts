@@ -57,19 +57,33 @@ function getNumericOrder(el: DomElementLike): number | null {
 function insertByOrder(root: DomElementLike, slotName: string, itemEl: DomElementLike): void {
   const myOrder = getNumericOrder(itemEl);
   const myKey = itemEl.getAttribute("data-key") ?? "";
-  const siblings = getSlotChildren(root, slotName).filter((c) => c !== itemEl);
+  const allSlot = getSlotChildren(root, slotName);
+  const siblings = allSlot.filter((c) => c !== itemEl);
 
-  if (myOrder !== null) {
-    for (const sib of siblings) {
-      const sibOrder = getNumericOrder(sib);
-      const sibKey = sib.getAttribute("data-key") ?? "";
-      if (sibOrder === null || myOrder < sibOrder || (myOrder === sibOrder && myKey < sibKey)) {
-        root.insertBefore(itemEl, sib);
-        return;
-      }
+  let ref: DomElementLike | null = null;
+  for (const sib of siblings) {
+    const sibOrder = getNumericOrder(sib);
+    const sibKey = sib.getAttribute("data-key") ?? "";
+    const before =
+      myOrder !== null
+        ? sibOrder === null ||
+          myOrder < sibOrder ||
+          (myOrder === sibOrder && myKey.localeCompare(sibKey) < 0)
+        : sibOrder === null && myKey.localeCompare(sibKey) < 0;
+    if (before) {
+      ref = sib;
+      break;
     }
   }
-  root.appendChild(itemEl);
+
+  const curIdx = allSlot.indexOf(itemEl);
+  if (ref) {
+    if (curIdx !== -1 && allSlot[curIdx + 1] === ref) return;
+    root.insertBefore(itemEl, ref);
+  } else {
+    if (curIdx !== -1 && curIdx === allSlot.length - 1) return;
+    root.appendChild(itemEl);
+  }
 }
 
 function syncElementFields(
@@ -189,6 +203,7 @@ function syncSlotMap(root: DomElementLike, slotName: string, map: Record<string,
   });
 
   const keep = new Set<string>();
+  const ordered: DomElementLike[] = [];
   for (const [key, value] of entries) {
     keep.add(key);
     const existing = byKey.get(key);
@@ -202,11 +217,27 @@ function syncSlotMap(root: DomElementLike, slotName: string, map: Record<string,
       if (existing) existing.remove();
       el = createItemElement(root, slotName, value, key);
     }
-    root.appendChild(el);
+    ordered.push(el);
   }
 
   for (const [key, child] of byKey) {
     if (!keep.has(key)) child.remove();
+  }
+
+  const current = getSlotChildren(root, slotName);
+  for (let i = 0; i < ordered.length; i++) {
+    const el = ordered[i]!;
+    if (current[i] === el) continue;
+    const ref = current[i];
+    const oldIdx = current.indexOf(el);
+    if (oldIdx !== -1) current.splice(oldIdx, 1);
+    if (ref) {
+      root.insertBefore(el, ref);
+      current.splice(i, 0, el);
+    } else {
+      root.appendChild(el);
+      current.push(el);
+    }
   }
 }
 
@@ -216,7 +247,7 @@ function readElementAsJson(el: DomElementLike): Record<string, unknown> {
   if (linkedDoc) {
     result.ref = `doc://${linkedDoc}`;
     for (const name of el.getAttributeNames()) {
-      if (name === "data-doc" || name === "data-rev" || !name.startsWith("data-")) continue;
+      if (name === "data-doc" || name === "data-rev" || name === "data-epoch" || !name.startsWith("data-")) continue;
       const raw = el.getAttribute(name);
       if (raw !== null) result[name] = raw;
     }
@@ -348,6 +379,7 @@ function applySingleOp(root: DomElementLike, op: JsonPatchOperation): void {
       if (field === "ref") {
         target.removeAttribute("data-doc");
         target.removeAttribute("data-rev");
+        target.removeAttribute("data-epoch");
       }
       target.removeAttribute(toKebabCase(field));
     }

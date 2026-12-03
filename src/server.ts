@@ -1,7 +1,8 @@
 import index from "./app/index.html";
-import { APP_SCHEMAS, APP_VIEWS } from "./app/views.ts";
+import { APP_COLLECTION_VIEWS, APP_SCHEMAS, APP_VIEWS } from "./app/views.ts";
 import {
   createAppServer,
+  installGracefulShutdown,
   resolveRootToken,
   type AppServerOptions,
 } from "patchwork";
@@ -13,6 +14,7 @@ export function createServer(options: ServerOptions = {}) {
   return createAppServer({
     html: index,
     views: APP_VIEWS,
+    collectionViews: APP_COLLECTION_VIEWS,
     schemas: APP_SCHEMAS,
     ...options,
   });
@@ -21,6 +23,9 @@ export function createServer(options: ServerOptions = {}) {
 if (import.meta.main) {
   const rootToken = resolveRootToken();
   const server = createServer({ rootToken });
+  installGracefulShutdown(server, {
+    onShutdown: (signal) => console.log(`Received ${signal}, draining server...`),
+  });
   console.log(`Server running at ${server.url}`);
   console.log(`MCP endpoint at ${new URL("/mcp", server.url)}`);
   if (rootToken) {

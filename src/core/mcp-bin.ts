@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
-import { runStdioBridge } from "./mcp.ts";
+import { runMcpCli } from "./mcp-cli.ts";
 
-await runStdioBridge();
+const exitCode = await runMcpCli(process.argv.slice(2));
+if (exitCode !== 0) process.exit(exitCode);

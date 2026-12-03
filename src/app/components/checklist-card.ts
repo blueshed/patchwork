@@ -5,10 +5,11 @@ import "@awesome.me/webawesome/dist/components/icon/icon.js";
 import "@awesome.me/webawesome/dist/components/input/input.js";
 import type WaInput from "@awesome.me/webawesome/dist/components/input/input.js";
 import {
+  emitDocPatch,
   encodePointerSegment,
+  getItemKey,
   htmlTemplate,
   type AppToastDetail,
-  type DocPatchEventDetail,
   type JsonPatchOperation,
 } from "patchwork/client";
 import "./checklist-item.ts";
@@ -72,7 +73,7 @@ export class ChecklistCard extends HTMLElement {
       if (!text) return;
       this.inputEl.value = "";
       const maxOrder = this.getItems().reduce((m, el) => Math.max(m, Number(el.getAttribute("order")) || 0), 0);
-      this.emitPatch([{
+      emitDocPatch(this, [{
         op: "add",
         path: `/items/${encodePointerSegment(crypto.randomUUID())}`,
         value: { text, done: false, order: maxOrder + 1 },
@@ -80,13 +81,13 @@ export class ChecklistCard extends HTMLElement {
     });
 
     this.addEventListener("item-toggle", (e) => {
-      const id = this.keyOf(e.target);
-      if (id) this.emitPatch([{ op: "replace", path: `/items/${encodePointerSegment(id)}/done`, value: e.detail.checked }]);
+      const id = getItemKey(e.target as Element | null);
+      if (id) emitDocPatch(this, [{ op: "replace", path: `/items/${encodePointerSegment(id)}/done`, value: e.detail.checked }]);
     });
 
     this.addEventListener("item-remove", (e) => {
-      const id = this.keyOf(e.target);
-      if (id) this.emitPatch([{ op: "remove", path: `/items/${encodePointerSegment(id)}` }]);
+      const id = getItemKey(e.target as Element | null);
+      if (id) emitDocPatch(this, [{ op: "remove", path: `/items/${encodePointerSegment(id)}` }]);
     });
 
     this.addEventListener("doc-patched", (e) => {
@@ -117,17 +118,8 @@ export class ChecklistCard extends HTMLElement {
   disconnectedCallback(): void { this.observer.disconnect(); }
   attributeChangedCallback(): void { this.renderHeader(); }
 
-  private keyOf(target: EventTarget | null): string | null {
-    const el = target as ChecklistItem | null;
-    return el?.getAttribute("data-key") ?? el?.getAttribute("id") ?? null;
-  }
-
   private getItems(): ChecklistItem[] {
     return Array.from(this.children).filter((c): c is ChecklistItem => c.getAttribute("slot") === "items");
-  }
-
-  private emitPatch(patch: JsonPatchOperation[]): void {
-    this.dispatchEvent(new CustomEvent<DocPatchEventDetail>("doc-patch", { bubbles: true, composed: true, detail: { patch } }));
   }
 
   private renderHeader(): void {

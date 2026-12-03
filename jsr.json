@@ -1,0 +1,24 @@
+{
+  "name": "@blueshed/patchwork",
+  "version": "0.15.0",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/core/index.ts",
+    "./client": "./src/core/client/index.ts",
+    "./client/icons": "./src/core/client/icons.ts",
+    "./client/members-card": "./src/core/client/members-card.ts",
+    "./mcp": "./src/core/mcp.ts",
+    "./test": "./src/core/test-harness.ts"
+  },
+  "publish": {
+    "include": [
+      "src/core/**/*.ts",
+      "skills/patchwork/SKILL.md",
+      "LICENSE",
+      "readme.md"
+    ],
+    "exclude": [
+      "src/core/**/*.test.ts"
+    ]
+  }
+}

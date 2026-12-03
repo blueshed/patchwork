@@ -145,6 +145,7 @@ function hydrateNode(
   docs: Record<string, unknown>,
   getRev: (name: string) => number,
   visited: Set<string>,
+  epoch?: string,
 ): boolean {
   const doc = docs[docName];
   if (!isRecord(doc)) return false;
@@ -152,6 +153,7 @@ function hydrateNode(
   const rev = getRev(docName);
   if (rev > 0) {
     node.setAttribute("data-rev", String(rev));
+    if (epoch) node.setAttribute("data-epoch", epoch);
   }
 
   applyPatchToElement(node, [{ op: "replace", path: "", value: doc }]);
@@ -161,7 +163,7 @@ function hydrateNode(
   for (const child of node.children) {
     const linkedDoc = child.getAttribute("data-doc");
     if (linkedDoc && !nextVisited.has(linkedDoc)) {
-      hydrateNode(child, linkedDoc, docs, getRev, nextVisited);
+      hydrateNode(child, linkedDoc, docs, getRev, nextVisited, epoch);
     }
   }
   return true;
@@ -172,6 +174,7 @@ export function renderDocumentsHtml(
   docs: Record<string, unknown>,
   getRev: (docName: string) => number,
   rootDoc = "workspace",
+  epoch?: string,
 ): Response {
   const rewritten = new HTMLRewriter()
     .on("[data-doc]", {
@@ -189,7 +192,7 @@ export function renderDocumentsHtml(
 
         const originalAttrs = [...el.attributes];
         const node = new HtmlNode(el.tagName, originalAttrs);
-        if (!hydrateNode(node, docName, docs, getRev, new Set())) return;
+        if (!hydrateNode(node, docName, docs, getRev, new Set(), epoch)) return;
 
         for (const [name] of originalAttrs) {
           if (!node.attrs.has(name)) {

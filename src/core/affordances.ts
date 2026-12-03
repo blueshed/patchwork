@@ -1,7 +1,8 @@
 import { matchesAccessRule, type AccessContext } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { isRecord } from "./json-patch.ts";
-import { isItemBlockedFromRemoval } from "./rules-checks.ts";
+import { isItemBlockedFromRemoval, matchesWhere } from "./rules-checks.ts";
+import { canApplyNumericEffects } from "./rules-effects.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
@@ -19,6 +20,7 @@ export function matchesEditableWhen(
   rule: EditableWhenRule,
   item: Record<string, unknown>,
 ): boolean {
+  if ("where" in rule) return matchesWhere(rule.where, item);
   const current = item[rule.field];
   if (rule.equals !== undefined) return current === rule.equals;
   if (rule.in !== undefined) return rule.in.includes(current as string | number | boolean);
@@ -34,7 +36,15 @@ export function schemaUsesAffordances(schema: DocumentSchema): boolean {
   if (schema.affordances === false) return false;
   if (schema.affordances === true) return true;
   for (const col of Object.values(schema.collections ?? {})) {
-    if (col.add || col.remove || col.readItem || col.preventRemoveWhen?.length) return true;
+    if (
+      col.add ||
+      col.remove ||
+      col.readItem ||
+      col.preventRemoveWhen?.length ||
+      col.effects?.some((e) => e.on === "remove")
+    ) {
+      return true;
+    }
     for (const field of Object.values(col.fields)) {
       if (field.moves?.length || field.editableWhen || field.write) return true;
     }
@@ -73,7 +83,13 @@ export function computeItemAffordances(
         if (
           moveMatchesFrom(move.from, currentVal) &&
           matchesAccessRule(move.by, actor, itemCtx) &&
-          !allowedMoves.includes(move.to)
+          !allowedMoves.includes(move.to) &&
+          canApplyNumericEffects(
+            col,
+            { kind: "move", statusField: fieldName, from: String(currentVal), to: move.to },
+            item,
+            docs,
+          )
         ) {
           allowedMoves.push(move.to);
         }
@@ -89,7 +105,8 @@ export function computeItemAffordances(
   const canRemove =
     col.allowRemove !== false &&
     matchesAccessRule(col.remove ?? col.write ?? schema.write, actor, itemCtx) &&
-    !isItemBlockedFromRemoval(col, ctx.itemId ?? "", docs);
+    !isItemBlockedFromRemoval(col, ctx.itemId ?? "", docs) &&
+    canApplyNumericEffects(col, { kind: "remove" }, item, docs);
 
   return { allowedMoves, canRemove, editableFields };
 }
@@ -140,7 +157,8 @@ export function attachDocumentAffordances(
     const emitRemove =
       col.remove !== undefined ||
       col.allowRemove === false ||
-      Boolean(col.preventRemoveWhen?.length);
+      Boolean(col.preventRemoveWhen?.length) ||
+      Boolean(col.effects?.some((e) => e.on === "remove"));
     const emitEditable = colHasEditableMeta(col) || schema.affordances === true;
     if (!emitMoves && !emitRemove && !emitEditable) continue;
 

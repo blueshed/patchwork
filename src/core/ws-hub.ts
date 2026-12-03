@@ -8,7 +8,7 @@ import {
   type PresenceSnapshot,
 } from "./auth.ts";
 import type { DocAccess } from "./doc-access.ts";
-import { diffJson, isJsonPatch, isRecord } from "./json-patch.ts";
+import { diffJson, isJsonPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
 import { parseDocTarget, type JsonDocumentStore } from "./store.ts";
 
 export interface ProjectedEntry {
@@ -37,64 +37,114 @@ const topicFor = (doc: string) => `doc:${doc}`;
 function sendError(ws: Bun.ServerWebSocket<WsData>, error: string, doc?: string): void {
   ws.send(JSON.stringify(doc !== undefined ? { type: "error", doc, error } : { type: "error", error }));
 }
+function sendRevokedDoc(ws: Bun.ServerWebSocket<WsData>, doc: string, reason: string): void {
+  ws.send(JSON.stringify({ type: "revoked-doc", doc, reason }));
+}
 
 export function createWsHub(options: WsHubOptions) {
   const { store, rootToken, sealKey, getMembersDoc, access } = options;
   const activeSockets = new Set<Bun.ServerWebSocket<WsData>>();
+  const socketQueues = new WeakMap<Bun.ServerWebSocket<WsData>, Promise<void>>();
+  const serverEpoch = crypto.randomUUID().slice(0, 12);
   let membersViewRev = 0;
 
   const getPresence = (): PresenceSnapshot =>
     collectPresence(Array.from(activeSockets, (ws) => ws.data.actor));
 
-  async function broadcastMembersView(membersDoc?: MembersDocument): Promise<void> {
+  function enqueueSocket(
+    ws: Bun.ServerWebSocket<WsData>,
+    fn: () => Promise<void> | void,
+  ): Promise<void> {
+    const prev = socketQueues.get(ws) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (!activeSockets.has(ws)) return;
+        await fn();
+      });
+    socketQueues.set(ws, next);
+    return next;
+  }
+
+  function sendPatch(
+    ws: Bun.ServerWebSocket<WsData>,
+    doc: string,
+    rev: number,
+    patch: JsonPatchOperation[],
+  ): void {
+    ws.send(JSON.stringify({ type: "patch", doc, rev, epoch: serverEpoch, patch }));
+  }
+
+  function clientHasCurrentRev(parsed: Record<string, unknown>, currentRev: number): boolean {
+    return (
+      typeof parsed.rev === "number" &&
+      parsed.rev === currentRev &&
+      parsed.epoch === serverEpoch
+    );
+  }
+
+  async function syncMembersForSocket(ws: Bun.ServerWebSocket<WsData>): Promise<void> {
     if (!rootToken || !sealKey) return;
-    const doc = membersDoc ?? (await getMembersDoc());
-    const presence = getPresence();
-    const rev = membersViewRev;
-    for (const ws of [...activeSockets]) {
-      const actor = ws.data.actor;
-      if (!ws.data.subscribedMembers || !actor || actor.capability) continue;
-      const stillActive =
-        (actor.isBdfl && !actor.isAgent) ||
-        doc.members.some((m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash)) ||
-        doc.agents.some((a) => hashesEqual(a.tokenHash, actor.tokenHash));
-      if (!stillActive) continue;
-      const nextView = projectMembersForActor(doc, actor, rootToken, sealKey, presence);
-      const delta = ws.data.lastMembersView
-        ? diffJson(ws.data.lastMembersView, nextView)
-        : [{ op: "replace" as const, path: "", value: nextView }];
-      ws.data.lastMembersView = nextView;
-      if (delta.length > 0 && activeSockets.has(ws)) {
-        ws.send(JSON.stringify({ type: "patch", doc: MEMBERS_DOC, rev, patch: delta }));
-      }
+    const actor = ws.data.actor;
+    if (!ws.data.subscribedMembers || !actor || actor.capability) return;
+    const doc = await getMembersDoc();
+    if (!activeSockets.has(ws) || !ws.data.subscribedMembers) return;
+    const stillActive =
+      (actor.isBdfl && !actor.isAgent) ||
+      doc.members.some((m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash)) ||
+      doc.agents.some((a) => hashesEqual(a.tokenHash, actor.tokenHash));
+    if (!stillActive) return;
+    const nextView = projectMembersForActor(doc, actor, rootToken, sealKey, getPresence());
+    const delta = ws.data.lastMembersView
+      ? diffJson(ws.data.lastMembersView, nextView)
+      : [{ op: "replace" as const, path: "", value: nextView }];
+    ws.data.lastMembersView = nextView;
+    if (delta.length > 0 && activeSockets.has(ws)) {
+      sendPatch(ws, MEMBERS_DOC, membersViewRev, delta);
     }
   }
 
-  async function syncProjectedEntry(
+  function broadcastMembersView(): void {
+    if (!rootToken || !sealKey) return;
+    for (const ws of [...activeSockets]) {
+      const actor = ws.data.actor;
+      if (!ws.data.subscribedMembers || !actor || actor.capability) continue;
+      void enqueueSocket(ws, () => syncMembersForSocket(ws));
+    }
+  }
+
+  async function syncProjectedEntryNow(
     ws: Bun.ServerWebSocket<WsData>,
     target: string,
     entry: ProjectedEntry,
-    rev: number,
   ): Promise<void> {
     if (!activeSockets.has(ws) || ws.data.projectedDocs.get(target) !== entry) return;
     try {
       const nextVal = await access.readDocument(ws.data.actor, target);
       if (!activeSockets.has(ws) || ws.data.projectedDocs.get(target) !== entry) return;
+      const rev = store.getRevision(entry.baseName);
       const delta =
         entry.lastValue !== undefined
           ? diffJson(entry.lastValue, nextVal)
           : [{ op: "replace" as const, path: "", value: nextVal }];
       entry.lastValue = nextVal;
       if (delta.length > 0) {
-        ws.send(JSON.stringify({ type: "patch", doc: target, rev, patch: delta }));
+        sendPatch(ws, target, rev, delta);
       }
     } catch (error) {
       ws.data.projectedDocs.delete(target);
       if (activeSockets.has(ws)) {
-        const reason = error instanceof Error ? error.message : `Read access revoked for "${entry.baseName}"`;
-        ws.send(JSON.stringify({ type: "revoked-doc", doc: target, reason }));
+        sendRevokedDoc(ws, target, error instanceof Error ? error.message : `Read access revoked for "${entry.baseName}"`);
       }
     }
+  }
+
+  function scheduleProjectedSync(
+    ws: Bun.ServerWebSocket<WsData>,
+    target: string,
+    entry: ProjectedEntry,
+  ): void {
+    void enqueueSocket(ws, () => syncProjectedEntryNow(ws, target, entry));
   }
 
   /**
@@ -102,41 +152,57 @@ export function createWsHub(options: WsHubOptions) {
    * - Revokes and unsubscribes any doc/view the socket can no longer read.
    * - Pushes fresh per-socket deltas for projected docs whose rows or affordances changed.
    */
-  async function revalidateSubscriptionsOnRoleChange(): Promise<void> {
-    const membersDoc = rootToken ? await getMembersDoc() : null;
+  function revalidateSubscriptionsOnRoleChange(): void {
     for (const ws of [...activeSockets]) {
-      if (!activeSockets.has(ws)) continue;
-      const roles = await access.resolveRoles(ws.data.actor);
+      void enqueueSocket(ws, async () => {
+        const [membersDoc, roles] = await Promise.all([
+          rootToken ? getMembersDoc() : Promise.resolve(null),
+          access.resolveRoles(ws.data.actor),
+        ]);
+        if (!activeSockets.has(ws)) return;
 
-      for (const target of [...ws.data.sharedDocs]) {
-        const base = parseDocTarget(target).name;
-        if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
-          ws.unsubscribe(topicFor(target));
-          ws.data.sharedDocs.delete(target);
-          if (activeSockets.has(ws)) {
-            ws.send(JSON.stringify({
-              type: "revoked-doc",
-              doc: target,
-              reason: `Read access revoked for "${base}"`,
-            }));
+        for (const target of [...ws.data.sharedDocs]) {
+          const base = parseDocTarget(target).name;
+          if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
+            ws.unsubscribe(topicFor(target));
+            ws.data.sharedDocs.delete(target);
+            if (activeSockets.has(ws)) sendRevokedDoc(ws, target, `Read access revoked for "${base}"`);
           }
         }
-      }
 
-      for (const [target, entry] of [...ws.data.projectedDocs]) {
-        if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
-          ws.data.projectedDocs.delete(target);
-          if (activeSockets.has(ws)) {
-            ws.send(JSON.stringify({
-              type: "revoked-doc",
-              doc: target,
-              reason: `Read access revoked for "${entry.baseName}"`,
-            }));
+        for (const [target, entry] of [...ws.data.projectedDocs]) {
+          if (!access.canRead(ws.data.actor, target, membersDoc, roles)) {
+            ws.data.projectedDocs.delete(target);
+            if (activeSockets.has(ws)) sendRevokedDoc(ws, target, `Read access revoked for "${entry.baseName}"`);
+          } else {
+            await syncProjectedEntryNow(ws, target, entry);
           }
-        } else {
-          await syncProjectedEntry(ws, target, entry, store.getRevision(entry.baseName));
         }
-      }
+      });
+    }
+  }
+
+  function revokeSocket(ws: Bun.ServerWebSocket<WsData>, reason: string): void {
+    ws.send(JSON.stringify({ type: "revoked", reason }));
+    ws.close(4001, reason.slice(0, 120));
+    activeSockets.delete(ws);
+  }
+
+  function revalidateCapabilitySockets(changedDoc: string): void {
+    for (const ws of [...activeSockets]) {
+      if (ws.data.actor?.capability?.doc !== changedDoc) continue;
+      void enqueueSocket(ws, async () => {
+        if (!(await access.isCapabilityStillValid(ws.data.actor))) {
+          revokeSocket(ws, "This access link is no longer valid.");
+        }
+      });
+    }
+  }
+
+  function closeAll(code = 1001, reason = "Server shutting down"): void {
+    for (const ws of [...activeSockets]) {
+      try { ws.close(code, reason); } catch { /* ignore */ }
+      activeSockets.delete(ws);
     }
   }
 
@@ -146,10 +212,7 @@ export function createWsHub(options: WsHubOptions) {
       if (!actor) continue;
       const matchMember = revocation.memberId !== undefined && actor.memberId === revocation.memberId;
       const matchToken = revocation.tokenHash !== undefined && actor.tokenHash === revocation.tokenHash;
-      if (!matchMember && !matchToken) continue;
-      ws.send(JSON.stringify({ type: "revoked", reason: revocation.reason }));
-      ws.close(4001, revocation.reason.slice(0, 120));
-      activeSockets.delete(ws);
+      if (matchMember || matchToken) revokeSocket(ws, revocation.reason);
     }
   }
 
@@ -157,7 +220,7 @@ export function createWsHub(options: WsHubOptions) {
     activeSockets.add(ws);
     if (rootToken && ws.data.actor && !ws.data.actor.capability) {
       membersViewRev += 1;
-      void broadcastMembersView();
+      broadcastMembersView();
     }
   }
 
@@ -165,7 +228,7 @@ export function createWsHub(options: WsHubOptions) {
     activeSockets.delete(ws);
     if (rootToken && ws.data.actor && !ws.data.actor.capability) {
       membersViewRev += 1;
-      void broadcastMembersView();
+      broadcastMembersView();
     }
   }
 
@@ -196,70 +259,61 @@ export function createWsHub(options: WsHubOptions) {
 
     switch (type) {
       case "subscribe": {
-        try {
-          const target = parseDocTarget(doc);
-          if (target.name === MEMBERS_DOC) {
-            if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
-            const currentRev = membersViewRev;
-            const projected = projectMembersForActor(
-              await getMembersDoc(),
-              ws.data.actor,
-              rootToken,
-              sealKey,
-              getPresence(),
-            );
-            ws.data.subscribedMembers = true;
-            ws.data.lastMembersView = projected;
-            if (typeof parsed.rev === "number" && parsed.rev === currentRev) return;
-            ws.send(JSON.stringify({
-              type: "patch",
-              doc: MEMBERS_DOC,
-              rev: currentRev,
-              patch: [{ op: "replace", path: "", value: projected }],
-            }));
-            return;
+        await enqueueSocket(ws, async () => {
+          try {
+            const target = parseDocTarget(doc);
+            if (target.name === MEMBERS_DOC) {
+              if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
+              const currentRev = membersViewRev;
+              const projected = projectMembersForActor(
+                await getMembersDoc(),
+                ws.data.actor,
+                rootToken,
+                sealKey,
+                getPresence(),
+              );
+              if (!activeSockets.has(ws)) return;
+              ws.data.subscribedMembers = true;
+              ws.data.lastMembersView = projected;
+              if (clientHasCurrentRev(parsed, currentRev)) return;
+              sendPatch(ws, MEMBERS_DOC, currentRev, [{ op: "replace", path: "", value: projected }]);
+              return;
+            }
+
+            const current = await access.readDocument(ws.data.actor, doc);
+            if (!activeSockets.has(ws)) return;
+            const currentRev = store.getRevision(target.name);
+
+            if (access.needsPerSocketProjection(doc)) {
+              ws.data.projectedDocs.set(doc, { baseName: target.name, lastValue: current });
+              if (clientHasCurrentRev(parsed, currentRev)) return;
+              sendPatch(ws, doc, currentRev, [{ op: "replace", path: "", value: current }]);
+              return;
+            }
+
+            ws.data.sharedDocs.add(doc);
+            ws.subscribe(topicFor(doc));
+            if (clientHasCurrentRev(parsed, currentRev)) return;
+            sendPatch(ws, doc, currentRev, [{ op: "replace", path: "", value: current }]);
+          } catch (error) {
+            sendError(ws, error instanceof Error ? error.message : "Failed to load document", doc);
           }
-
-          const current = await access.readDocument(ws.data.actor, doc);
-          const currentRev = store.getRevision(target.name);
-
-          if (access.needsPerSocketProjection(doc)) {
-            ws.data.projectedDocs.set(doc, { baseName: target.name, lastValue: current });
-            if (typeof parsed.rev === "number" && parsed.rev === currentRev) return;
-            ws.send(JSON.stringify({
-              type: "patch",
-              doc,
-              rev: currentRev,
-              patch: [{ op: "replace", path: "", value: current }],
-            }));
-            return;
-          }
-
-          ws.data.sharedDocs.add(doc);
-          ws.subscribe(topicFor(doc));
-          if (typeof parsed.rev === "number" && parsed.rev === currentRev) return;
-          ws.send(JSON.stringify({
-            type: "patch",
-            doc,
-            rev: currentRev,
-            patch: [{ op: "replace", path: "", value: current }],
-          }));
-        } catch (error) {
-          sendError(ws, error instanceof Error ? error.message : "Failed to load document", doc);
-        }
+        });
         return;
       }
 
       case "unsubscribe": {
-        if (doc === MEMBERS_DOC) {
-          ws.data.subscribedMembers = false;
-          ws.data.lastMembersView = undefined;
-        } else if (ws.data.projectedDocs.has(doc)) {
-          ws.data.projectedDocs.delete(doc);
-        } else {
-          ws.data.sharedDocs.delete(doc);
-          ws.unsubscribe(topicFor(doc));
-        }
+        await enqueueSocket(ws, () => {
+          if (doc === MEMBERS_DOC) {
+            ws.data.subscribedMembers = false;
+            ws.data.lastMembersView = undefined;
+          } else if (ws.data.projectedDocs.has(doc)) {
+            ws.data.projectedDocs.delete(doc);
+          } else {
+            ws.data.sharedDocs.delete(doc);
+            ws.unsubscribe(topicFor(doc));
+          }
+        });
         return;
       }
 
@@ -269,6 +323,10 @@ export function createWsHub(options: WsHubOptions) {
           return;
         }
         try {
+          if (ws.data.actor?.capability && !(await access.isCapabilityStillValid(ws.data.actor))) {
+            revokeSocket(ws, "This access link is no longer valid.");
+            return;
+          }
           await access.patchDocument(ws.data.actor, doc, parsed.patch);
         } catch (error) {
           sendError(ws, error instanceof Error ? error.message : "Failed to apply JSON Patch", doc);
@@ -282,36 +340,38 @@ export function createWsHub(options: WsHubOptions) {
   }
 
   function attachStore(publish: (topic: string, data: string) => void): void {
-    store.subscribe((doc, patch, value, rev) => {
+    store.subscribe((doc, patch, _value, rev) => {
       if (doc === MEMBERS_DOC) {
         membersViewRev += 1;
-        void broadcastMembersView(value as MembersDocument);
-        void revalidateSubscriptionsOnRoleChange();
+        broadcastMembersView();
+        revalidateSubscriptionsOnRoleChange();
         return;
       }
 
       if (access.needsPerSocketProjection(doc)) {
         for (const ws of [...activeSockets]) {
           for (const [target, entry] of [...ws.data.projectedDocs]) {
-            if (entry.baseName === doc) void syncProjectedEntry(ws, target, entry, rev);
+            if (entry.baseName === doc) scheduleProjectedSync(ws, target, entry);
           }
         }
       } else {
-        publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, patch }));
+        publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, epoch: serverEpoch, patch }));
       }
 
       for (const depDoc of access.getGuardDependentDocs(doc)) {
         if (depDoc === doc || !access.needsPerSocketProjection(depDoc)) continue;
-        const depRev = store.getRevision(depDoc);
         for (const ws of [...activeSockets]) {
           for (const [target, entry] of [...ws.data.projectedDocs]) {
-            if (entry.baseName === depDoc) void syncProjectedEntry(ws, target, entry, depRev);
+            if (entry.baseName === depDoc) scheduleProjectedSync(ws, target, entry);
           }
         }
       }
 
       if (access.rolesSource && doc === access.rolesSource.doc) {
-        void revalidateSubscriptionsOnRoleChange();
+        revalidateSubscriptionsOnRoleChange();
+      }
+      if (access.isCapabilityDoc(doc)) {
+        revalidateCapabilitySockets(doc);
       }
     });
   }
@@ -321,8 +381,11 @@ export function createWsHub(options: WsHubOptions) {
     close,
     message,
     collectPresence: getPresence,
+    broadcastMembersPresence: () => { membersViewRev += 1; broadcastMembersView(); },
     getMembersViewRev: () => membersViewRev,
+    getServerEpoch: () => serverEpoch,
     closeRevokedSockets,
+    closeAll,
     attachStore,
   };
 }

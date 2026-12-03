@@ -11,29 +11,16 @@ import {
   type MembersDocument,
 } from "./auth.ts";
 import { diffJson } from "./json-patch.ts";
+import { pruneRevokedNotes } from "./ops.ts";
+import { isSameOrigin, isSecureRequest, type ProxyConfig } from "./proxy.ts";
 import type { RateLimiter } from "./rate-limit.ts";
 import { renderNotePage } from "./ssr.ts";
 import type { JsonDocumentStore } from "./store.ts";
 
+export { isSameOrigin, isSecureRequest } from "./proxy.ts";
+
 export const UNAUTHENTICATED_NOTE =
   "This space is private. Open your personal sign-in link to enter.";
-
-export function isSecureRequest(req: Request): boolean {
-  return (
-    new URL(req.url).protocol === "https:" ||
-    req.headers.get("x-forwarded-proto") === "https"
-  );
-}
-
-export function isSameOrigin(req: Request): boolean {
-  const origin = req.headers.get("origin");
-  if (!origin) return true;
-  try {
-    return new URL(origin).host === new URL(req.url).host;
-  } catch {
-    return false;
-  }
-}
 
 export function summarizeGroupAction(action: GroupAction): string {
   switch (action.kind) {
@@ -52,6 +39,8 @@ export interface AuthRoutesDeps {
   sealKey: Buffer | null;
   store: JsonDocumentStore;
   rateLimiter: RateLimiter;
+  proxyConfig?: ProxyConfig;
+  revokedNoteTtlMs?: number;
   getMembersDoc: () => Promise<MembersDocument>;
   authenticateRequest: (req: Request) => Promise<Actor | null>;
   enqueueMembersOp: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -69,6 +58,8 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
     sealKey,
     store,
     rateLimiter,
+    proxyConfig,
+    revokedNoteTtlMs,
     getMembersDoc,
     authenticateRequest,
     enqueueMembersOp,
@@ -78,14 +69,14 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
 
   return {
     logout: (req: Request): Response => {
-      if (!isSameOrigin(req)) {
+      if (!isSameOrigin(req, proxyConfig)) {
         return Response.json({ error: "Cross-origin request blocked" }, { status: 403 });
       }
       return Response.json(
         { ok: true },
         {
           headers: {
-            "set-cookie": buildClearAuthCookie(isSecureRequest(req)),
+            "set-cookie": buildClearAuthCookie(isSecureRequest(req, proxyConfig)),
             "cache-control": "no-store",
           },
         },
@@ -93,7 +84,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
     },
 
     action: async (req: Request): Promise<Response> => {
-      if (!isSameOrigin(req)) {
+      if (!isSameOrigin(req, proxyConfig)) {
         return Response.json({ error: "Cross-origin request blocked" }, { status: 403 });
       }
       if (!rootToken || !sealKey) {
@@ -168,7 +159,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
         return renderNotePage(UNAUTHENTICATED_NOTE, 401);
       }
 
-      const secure = isSecureRequest(req);
+      const secure = isSecureRequest(req, proxyConfig);
       const actor = resolveActor(token, await getMembersDoc(), rootToken);
       if (actor) {
         return new Response(null, {
@@ -183,10 +174,16 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
 
       const tokenHash = hashToken(token);
       const revokedReason = await enqueueMembersOp(async () => {
-        const latest = await getMembersDoc();
-        const reason = latest.revokedNotes[tokenHash];
-        if (reason === undefined) return null;
-        await store.patch(MEMBERS_DOC, [{ op: "remove", path: `/revokedNotes/${tokenHash}` }]);
+        const current = await getMembersDoc();
+        const next = structuredClone(current);
+        pruneRevokedNotes(next, revokedNoteTtlMs);
+        const reason = next.revokedNotes[tokenHash] ?? null;
+        if (reason !== null) {
+          delete next.revokedNotes[tokenHash];
+          if (next.revokedNotesAt) delete next.revokedNotesAt[tokenHash];
+        }
+        const patch = diffJson(current, next);
+        if (patch.length > 0) await store.patch(MEMBERS_DOC, patch);
         return reason;
       });
 

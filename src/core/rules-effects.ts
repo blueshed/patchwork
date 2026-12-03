@@ -2,11 +2,13 @@ import type { RolesSource } from "./access.ts";
 import type { Actor } from "./auth.ts";
 import { generateToken } from "./crypto.ts";
 import { isRecord } from "./json-patch.ts";
+import { matchesWhere } from "./rules-checks.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
   FieldFill,
   FieldSchema,
+  NestedCollectionSchema,
   NumericEffect,
 } from "./schema-types.ts";
 
@@ -94,42 +96,11 @@ function refuseCallerFilledFields(
   }
 }
 
-function applyRowFills(
+/** Recomputes `product` and `sum` derived fills on a row in place. */
+export function recomputeRowComputedFills(
   fields: Record<string, FieldSchema>,
   row: Record<string, unknown>,
-  existingItems: Record<string, unknown>[],
-  docs: Record<string, unknown>,
-  actor: Actor | null,
 ): void {
-  // Pass 1: independent fills (initial, sequence, secret, actor, copy)
-  for (const [name, field] of Object.entries(fields)) {
-    const fill = field.fill;
-    if (!fill) continue;
-    switch (fill.kind) {
-      case "initial":
-        row[name] = fill.value;
-        break;
-      case "sequence":
-        row[name] = computeNextSequence(existingItems, name, fill.start ?? 1);
-        break;
-      case "secret":
-        row[name] = generateToken();
-        break;
-      case "actor":
-        if (!actor?.memberId) {
-          throw new Error(`Signed-in member required to fill "${name}"`);
-        }
-        row[name] = actor.memberId;
-        break;
-      case "copy":
-        row[name] = resolveCopyValue(fill, row, docs);
-        break;
-      default:
-        break;
-    }
-  }
-
-  // Pass 2: computed fills (product, sum)
   for (const [name, field] of Object.entries(fields)) {
     const fill = field.fill;
     if (!fill) continue;
@@ -157,6 +128,73 @@ function applyRowFills(
   }
 }
 
+/** Recomputes nested `product` fills and parent `product`/`sum` fills after an edit. */
+export function recomputeDerivedFills(
+  col: CollectionSchema,
+  item: Record<string, unknown>,
+): void {
+  for (const [nestedName, nestedSchema] of Object.entries(col.nested ?? {})) {
+    const arr = item[nestedName];
+    if (!Array.isArray(arr)) continue;
+    for (const el of arr) {
+      if (isRecord(el)) recomputeRowComputedFills(nestedSchema.fields, el);
+    }
+  }
+  recomputeRowComputedFills(col.fields, item);
+}
+
+function applyRowFills(
+  fields: Record<string, FieldSchema>,
+  row: Record<string, unknown>,
+  existingItems: Record<string, unknown>[],
+  docs: Record<string, unknown>,
+  actor: Actor | null,
+): void {
+  for (const [name, field] of Object.entries(fields)) {
+    const fill = field.fill;
+    if (!fill) continue;
+    switch (fill.kind) {
+      case "initial":
+        row[name] = fill.value;
+        break;
+      case "sequence":
+        row[name] = computeNextSequence(existingItems, name, fill.start ?? 1);
+        break;
+      case "secret":
+        row[name] = generateToken();
+        break;
+      case "actor":
+        if (!actor?.memberId) {
+          throw new Error(`Signed-in member required to fill "${name}"`);
+        }
+        row[name] = actor.memberId;
+        break;
+      case "copy":
+        row[name] = resolveCopyValue(fill, row, docs);
+        break;
+      default:
+        break;
+    }
+  }
+  recomputeRowComputedFills(fields, row);
+}
+
+/** Validates and populates server-filled fields on a newly written nested array. */
+export function applyNestedArrayFills(
+  nestedSchema: NestedCollectionSchema,
+  rawArray: unknown[],
+  docs: Record<string, unknown>,
+  actor: Actor | null,
+): unknown[] {
+  const cloned = structuredClone(rawArray);
+  for (const el of cloned) {
+    if (!isRecord(el)) continue;
+    refuseCallerFilledFields(nestedSchema.fields, el);
+    applyRowFills(nestedSchema.fields, el, [], docs, actor);
+  }
+  return cloned;
+}
+
 /** Validates caller omitted server-filled fields, then populates all fills on an added item. */
 export function applyItemFills(
   col: CollectionSchema,
@@ -171,11 +209,7 @@ export function applyItemFills(
   for (const [nestedName, nestedSchema] of Object.entries(col.nested ?? {})) {
     const rawArr = item[nestedName];
     if (!Array.isArray(rawArr)) continue;
-    for (const el of rawArr) {
-      if (!isRecord(el)) continue;
-      refuseCallerFilledFields(nestedSchema.fields, el);
-      applyRowFills(nestedSchema.fields, el, [], docs, actor);
-    }
+    item[nestedName] = applyNestedArrayFills(nestedSchema, rawArr, docs, actor);
   }
 
   applyRowFills(col.fields, item, existingItems, docs, actor);
@@ -184,6 +218,7 @@ export function applyItemFills(
 
 export type EffectTrigger =
   | { kind: "add" }
+  | { kind: "remove" }
   | { kind: "move"; statusField: string; from: string; to: string };
 
 function formatEffectMessage(
@@ -211,11 +246,90 @@ function formatEffectMessage(
   );
 }
 
-function effectMatches(effect: NumericEffect, trigger: EffectTrigger): boolean {
+function effectMatches(
+  effect: NumericEffect,
+  trigger: EffectTrigger,
+  item: Record<string, unknown>,
+): boolean {
   if (effect.on !== trigger.kind) return false;
-  if (trigger.kind === "add") return true;
+  if (effect.where && !matchesWhere(effect.where, item)) return false;
+  if (trigger.kind === "add" || trigger.kind === "remove") return true;
   if (effect.statusField && effect.statusField !== trigger.statusField) return false;
   return matchesStatus(effect.from, trigger.from) && matchesStatus(effect.to, trigger.to);
+}
+
+interface EffectDeltaUpdate {
+  targetItem: Record<string, unknown>;
+  targetField: string;
+  next: number;
+}
+
+function resolveEffectUpdates(
+  effect: NumericEffect,
+  item: Record<string, unknown>,
+  docs: Record<string, unknown>,
+): EffectDeltaUpdate[] {
+  const rows: Record<string, unknown>[] = effect.forEach
+    ? (Array.isArray(item[effect.forEach]) ? (item[effect.forEach] as unknown[]) : []).filter(isRecord)
+    : [item];
+
+  const deltasByKey = new Map<string, number>();
+  for (const row of rows) {
+    const key = row[effect.keyField];
+    if (typeof key !== "string" || !key.trim()) {
+      throw new Error(effect.missingMessage ?? `Missing "${effect.keyField}" for numeric effect`);
+    }
+    let delta: number;
+    if (typeof effect.delta === "number") {
+      delta = effect.delta;
+    } else {
+      const rawVal = row[effect.delta.field];
+      if (typeof rawVal !== "number" || !Number.isFinite(rawVal)) {
+        throw new Error(`Invalid numeric field "${effect.delta.field}" for effect`);
+      }
+      delta = rawVal * (effect.delta.sign ?? 1);
+    }
+    deltasByKey.set(key, roundNum((deltasByKey.get(key) ?? 0) + delta));
+  }
+
+  const targetDoc = docs[effect.targetDoc];
+  const targetCol = isRecord(targetDoc) ? targetDoc[effect.targetCollection] : undefined;
+  if (!isRecord(targetCol)) {
+    throw new Error(
+      effect.missingMessage ??
+        `Target collection "${effect.targetDoc}/${effect.targetCollection}" not found`,
+    );
+  }
+
+  const updates: EffectDeltaUpdate[] = [];
+  for (const [targetKey, delta] of deltasByKey) {
+    if (delta === 0) continue;
+    const targetItem = targetCol[targetKey];
+    if (!isRecord(targetItem)) {
+      throw new Error(
+        effect.missingMessage ??
+          `Target "${targetKey}" not found in "${effect.targetDoc}/${effect.targetCollection}"`,
+      );
+    }
+    const current = targetItem[effect.targetField];
+    if (typeof current !== "number" || !Number.isFinite(current)) {
+      throw new Error(
+        `Target field "${effect.targetDoc}/${effect.targetCollection}/${targetKey}/${effect.targetField}" is not numeric`,
+      );
+    }
+    const next = roundNum(current + delta);
+    if (
+      (effect.min !== undefined && next < effect.min) ||
+      (effect.max !== undefined && next > effect.max)
+    ) {
+      const msg = effect.message
+        ? formatEffectMessage(effect.message, targetKey, targetItem, current, next, delta)
+        : `Effect on "${effect.targetDoc}/${effect.targetCollection}/${targetKey}/${effect.targetField}" out of bounds (${next})`;
+      throw new Error(msg);
+    }
+    updates.push({ targetItem, targetField: effect.targetField, next });
+  }
+  return updates;
 }
 
 /**
@@ -230,67 +344,31 @@ export function applyNumericEffects(
   mutatedDocs: Set<string>,
 ): void {
   for (const effect of col.effects ?? []) {
-    if (!effectMatches(effect, trigger)) continue;
-
-    const rows: Record<string, unknown>[] = effect.forEach
-      ? (Array.isArray(item[effect.forEach]) ? item[effect.forEach] as unknown[] : []).filter(isRecord)
-      : [item];
-
-    const deltasByKey = new Map<string, number>();
-    for (const row of rows) {
-      const key = row[effect.keyField];
-      if (typeof key !== "string" || !key.trim()) {
-        throw new Error(effect.missingMessage ?? `Missing "${effect.keyField}" for numeric effect`);
-      }
-      let delta: number;
-      if (typeof effect.delta === "number") {
-        delta = effect.delta;
-      } else {
-        const rawVal = row[effect.delta.field];
-        if (typeof rawVal !== "number" || !Number.isFinite(rawVal)) {
-          throw new Error(`Invalid numeric field "${effect.delta.field}" for effect`);
-        }
-        delta = rawVal * (effect.delta.sign ?? 1);
-      }
-      deltasByKey.set(key, roundNum((deltasByKey.get(key) ?? 0) + delta));
-    }
-
-    const targetDoc = docs[effect.targetDoc];
-    const targetCol = isRecord(targetDoc) ? targetDoc[effect.targetCollection] : undefined;
-    if (!isRecord(targetCol)) {
-      throw new Error(
-        effect.missingMessage ??
-          `Target collection "${effect.targetDoc}/${effect.targetCollection}" not found`,
-      );
-    }
-
-    for (const [targetKey, delta] of deltasByKey) {
-      if (delta === 0) continue;
-      const targetItem = targetCol[targetKey];
-      if (!isRecord(targetItem)) {
-        throw new Error(
-          effect.missingMessage ??
-            `Target "${targetKey}" not found in "${effect.targetDoc}/${effect.targetCollection}"`,
-        );
-      }
-      const current = targetItem[effect.targetField];
-      if (typeof current !== "number" || !Number.isFinite(current)) {
-        throw new Error(
-          `Target field "${effect.targetDoc}/${effect.targetCollection}/${targetKey}/${effect.targetField}" is not numeric`,
-        );
-      }
-      const next = roundNum(current + delta);
-      if (
-        (effect.min !== undefined && next < effect.min) ||
-        (effect.max !== undefined && next > effect.max)
-      ) {
-        const msg = effect.message
-          ? formatEffectMessage(effect.message, targetKey, targetItem, current, next, delta)
-          : `Effect on "${effect.targetDoc}/${effect.targetCollection}/${targetKey}/${effect.targetField}" out of bounds (${next})`;
-        throw new Error(msg);
-      }
-      targetItem[effect.targetField] = next;
+    if (!effectMatches(effect, trigger, item)) continue;
+    const updates = resolveEffectUpdates(effect, item, docs);
+    for (const u of updates) {
+      u.targetItem[u.targetField] = u.next;
       mutatedDocs.add(effect.targetDoc);
     }
   }
+}
+
+/** Non-mutating check whether all matching numeric effects currently satisfy their target bounds. */
+export function canApplyNumericEffects(
+  col: CollectionSchema,
+  trigger: EffectTrigger,
+  item: Record<string, unknown>,
+  docs: Record<string, unknown> | undefined,
+): boolean {
+  if (!col.effects?.length || !docs) return true;
+  for (const effect of col.effects) {
+    if (!effectMatches(effect, trigger, item)) continue;
+    if (!(effect.targetDoc in docs)) continue;
+    try {
+      resolveEffectUpdates(effect, item, docs);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }

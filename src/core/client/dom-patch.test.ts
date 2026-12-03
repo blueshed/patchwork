@@ -14,6 +14,8 @@ class FakeElement implements DomElementLike {
   readonly children: FakeElement[] = [];
   parent: FakeElement | null = null;
   textContent: string | null = null;
+  appendCalls = 0;
+  insertBeforeCalls = 0;
   readonly ownerDocument = {
     createElement: (tagName: string) => new FakeElement(tagName),
   };
@@ -28,6 +30,7 @@ class FakeElement implements DomElementLike {
   getAttributeNames(): string[] { return [...this.attrs.keys()]; }
 
   appendChild<T extends DomElementLike>(node: T): T {
+    this.appendCalls += 1;
     const child = node as unknown as FakeElement;
     child.remove();
     child.parent = this;
@@ -36,6 +39,7 @@ class FakeElement implements DomElementLike {
   }
 
   insertBefore<T extends DomElementLike>(node: T, ref: DomElementLike | null): T {
+    this.insertBeforeCalls += 1;
     const child = node as unknown as FakeElement;
     child.remove();
     child.parent = this;
@@ -146,6 +150,70 @@ describe("DOM Patch engine", () => {
     // Remove item "a" by key
     applyPatchToElement(card, [{ op: "remove", path: "/items/a" }]);
     expect(card.children.map((c) => c.getAttribute("data-key"))).toEqual(["c", "b"]);
+  });
+
+  test("avoids destructive DOM re-appends when keyed item order is unchanged", () => {
+    const card = new FakeElement("checklist-card");
+    card.setAttribute("data-item-tag", "checklist-item");
+
+    applyPatchToElement(card, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          title: "Tasks",
+          items: {
+            a: { text: "First", done: false, order: 1 },
+            b: { text: "Second", done: false, order: 2 },
+            c: { text: "Third", done: false, order: 3 },
+          },
+        },
+      },
+    ]);
+    const [elA, elB, elC] = card.children;
+    card.appendCalls = 0;
+    card.insertBeforeCalls = 0;
+
+    // Re-applying a full snapshot with updated text but unchanged order performs ZERO DOM moves
+    applyPatchToElement(card, [
+      {
+        op: "replace",
+        path: "",
+        value: {
+          title: "Tasks",
+          items: {
+            a: { text: "First edited", done: true, order: 1 },
+            b: { text: "Second", done: false, order: 2 },
+            c: { text: "Third edited", done: false, order: 3 },
+          },
+        },
+      },
+    ]);
+    expect(card.appendCalls).toBe(0);
+    expect(card.insertBeforeCalls).toBe(0);
+    expect(card.children).toEqual([elA!, elB!, elC!]);
+    expect(elA!.getAttribute("text")).toBe("First edited");
+
+    // Replacing a single keyed item with the same order performs ZERO DOM moves
+    applyPatchToElement(card, [
+      { op: "replace", path: "/items/b", value: { text: "Second edited", done: true, order: 2 } },
+      { op: "replace", path: "/items/c/order", value: 3 },
+    ]);
+    expect(card.appendCalls).toBe(0);
+    expect(card.insertBeforeCalls).toBe(0);
+    expect(card.children).toEqual([elA!, elB!, elC!]);
+    expect(elB!.getAttribute("text")).toBe("Second edited");
+
+    // Inserting a new item at the front performs a single insertBefore without touching existing siblings
+    applyPatchToElement(card, [
+      { op: "add", path: "/items/z", value: { text: "Zero", done: false, order: 0 } },
+    ]);
+    expect(card.insertBeforeCalls).toBe(1);
+    expect(card.appendCalls).toBe(0);
+    expect(card.children.map((c) => c.getAttribute("data-key"))).toEqual(["z", "a", "b", "c"]);
+    expect(card.children[1]).toBe(elA);
+    expect(card.children[2]).toBe(elB);
+    expect(card.children[3]).toBe(elC);
   });
 
   test("resolves per-slot custom element tags and falls back to div for unsafe tags", () => {

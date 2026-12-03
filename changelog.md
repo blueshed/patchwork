@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.0] - 2026-12-02
+
+### Added
+- **Declarative collection views & rollups (`src/core/collection-views.ts`, `src/core/server.ts`):** Added `collectionViews` (`createCollectionView`, `validateCollectionViews`) with `where`, typed `filterParams`, `searchFields` (`?q=`), multi-field `sortBy`, `paginate`, pre-pagination `rollups` (`count` / `sum`), and automatic `read` / `readItem` / `capabilityField` inheritance across SSR, `/ws`, and `/mcp`.
+- **Built-in MCP agent guide & developer skill (`src/core/mcp.ts`, `src/core/schema-describe.ts`, `skills/patchwork/SKILL.md`, `package.json`):** Added MCP `initialize` `instructions`, a live `patchwork://guide` resource, and `prompts/list` + `prompts/get` (`patchwork-guide`) tailored to caller permissions. Added `skills/patchwork/SKILL.md` teaching AI coding agents how to build with `patchwork` (shipped in package `files` and preserved by `bun create`).
+- **Starter demo polish (`src/app/`, `src/server.ts`):** Migrated `checklist-page` to declarative `collectionViews` with `doneCount`/`remainingCount` rollups, adopted `emitDocPatch` and `getItemKey` in components, wired `doc-error` to toasts, and added a pure-CSS `html[data-sync-state]` live status pill.
+- **Rich MCP discovery, live SSE sessions, and agent onboarding (`src/core/schema-describe.ts`, `src/core/mcp.ts`, `src/core/mcp-sessions.ts`, `src/core/mcp-cli.ts`, `src/core/client/agent-row.ts`):** Added tool `annotations`, `resources/templates/list` (including parameterized views), rich schema rule descriptions, `rev` / `expectedRev` conflict checks and `dryRun` diff previews on `patch_document`, live `GET /mcp` SSE `notifications/resources/updated` + `Mcp-Session-Id` + live MCP agent presence, `patchwork-mcp` CLI flags (`--url`, `--token`, `--code`, `--doctor`), and a **Copy MCP config** button on `<agent-row>`.
+- **`patchwork/test` story harness & client DX helpers (`src/core/test-harness.ts`, `src/core/client/helpers.ts`, `src/core/client/dom-sync.ts`, `src/core/client/icons.ts`):** Exported `createAppHarness` (`asBdfl`, `asAnon`, `asToken`, `asHolder`, `invite`, `asAgent`, `mcp`, `ssr`, `subscribe`, `openMcpSse`), pure Light DOM helpers (`emitDocPatch`, `readAffordances`, `getItemKey`, `buildAgentMcpConfig`), `data-sync-state` + targeted `doc-error` events, and extensible `patchwork/client/icons` (`addLucideIcons`, `registerLucideIcons(extraIcons)`).
+- **Reverse-proxy support, lifecycle hardening, and release manifests (`src/core/proxy.ts`, `src/core/ops.ts`, `src/core/rate-limit.ts`, `jsr.json`):** Added `TRUST_PROXY` and `PUBLIC_ORIGIN` for client IP rate limiting, `Secure` cookies, and `Origin` checks; bounded TTL eviction on `createRateLimiter` extended to `/mcp`, `/ws`, and capability codes; independent `SEAL_KEY` decoupled from `ROOT_TOKEN` with resilient `tryUnsealToken`; live capability revocation on open `/ws` and MCP SSE sessions; `revokedNotes` TTL pruning; fail-closed `NODE_ENV=production` auth guard (`PATCHWORK_ALLOW_OPEN=1`); in-process SSR shell loading/caching; `SIGTERM`/`SIGINT` graceful drain (`drainServer`, `installGracefulShutdown`, `store.flush()`); and pinned `bun-create` release tags.
+
+### Fixed
+- **Unified patch evaluation & boot-time schema validation (`src/core/rules-eval.ts`, `src/core/schema.ts`):** Routed all schema-declared patches through `evaluateSchemaPatch` (fixing `{ party }` enforcement on simple schemas) and added boot-time `validateSchemas()` checks.
+- **Non-destructive DOM patching (`src/core/client/dom-patch.ts`):** Guarded `insertByOrder` and `syncSlotMap` against redundant DOM re-appends to preserve input focus and avoid extra `connectedCallback` runs.
+- **Live `/ws` & persistence hardening (`src/core/ws-hub.ts`, `src/core/client/dom-sync.ts`, `src/core/fs-atomic.ts`, `src/core/store.ts`, `src/core/activity.ts`):** Added per-socket serial projection queues, `serverEpoch` restart handshake, client pong watchdog with jittered backoff, two-phase `.tmp` batch commits + startup orphan `.tmp` sweep, and synchronous `activity.jsonl` hydration + bounded rotation.
+- **Rule primitive polish (`src/core/rules-eval.ts`, `src/core/rules-effects.ts`, `src/core/affordances.ts`):** Unified `EditableWhenRule` onto `WhereFilter`, recomputed `product`/`sum` fills on field and nested edits, added `on: "remove"` (+ optional `where`) to `NumericEffect`, and reflected effect bounds truthfully in `allowedMoves` and `canRemove`.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

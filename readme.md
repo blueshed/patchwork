@@ -25,7 +25,7 @@ cd my-app
 bun run dev
 ```
 
-New apps depend on `patchwork` as a package (`github:blueshed/patchwork`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and picks up core fixes by upgrading.
+New apps depend on `patchwork` pinned to the current release tag (`github:blueshed/patchwork#v0.15.0`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and upgrades cleanly on your schedule.
 
 ### Run With Docker
 
@@ -123,10 +123,12 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 
 | Import | Contents |
 | --- | --- |
-| `patchwork` | `createAppServer`, `resolveRootToken`, `JsonDocumentStore`, schema & rule engine types/helpers, JSON Patch, MCP, SSR |
-| `patchwork/client` | `observeDomDocuments`, `createDomSyncClient`, `htmlTemplate`, `registerLucideIcons`, `applyPatchToElement`, pointer helpers |
+| `patchwork` | `createAppServer`, `createCollectionView`, `installGracefulShutdown`, `drainServer`, `JsonDocumentStore`, schema & rule engine, proxy/rate-limit, MCP, SSR |
+| `patchwork/client` | `observeDomDocuments`, `createDomSyncClient`, `emitDocPatch`, `readAffordances`, `getItemKey`, `htmlTemplate`, `registerLucideIcons`, `applyPatchToElement` |
+| `patchwork/client/icons` | Core Lucide icons + `addLucideIcons` / `registerLucideIcons(extraIcons)` |
 | `patchwork/client/members-card` | Registers the `<members-card>` Web Component |
-| `patchwork/mcp` / `patchwork-mcp` | MCP Streamable HTTP handler and stdio bridge binary |
+| `patchwork/mcp` / `patchwork-mcp` | MCP Streamable HTTP + SSE handler and stdio CLI (`--url`, `--token`, `--code`, `--doctor`) |
+| `patchwork/test` | Story test harness (`createAppHarness` with `asBdfl`, `invite`, `asAgent`, `asHolder`, `openMcpSse`) |
 
 ### Endpoints
 
@@ -135,7 +137,7 @@ Then open `http://localhost:3000/auth/your-secret-root-token`.
 | `GET /` | Server-rendered `workspace` page (cards filtered by caller read access) |
 | `GET /p/:page` | Server-rendered page for any other document or view (supports `?code=` capability links) |
 | `GET /ws` | Single multiplexed WebSocket per tab (subscribe, unsubscribe, patch, ping/pong, `?code=`) |
-| `POST /mcp` | Streamable HTTP MCP server (`list_documents`, `get_document`, `create_document`, `patch_document`, `doc://` resources — filtered by caller read access) |
+| `POST / GET / DELETE /mcp` | Streamable HTTP + live SSE MCP server (`list_documents`, `get_document`, `create_document`, `patch_document` with `expectedRev` & `dryRun`, `resources/templates/list`, `resources/subscribe`) |
 | `GET /health` | Health check returning `{ ok, auth, uptime }` |
 | `GET /auth/:token` | Sign in with a personal or agent link |
 | `POST /auth/action` | Group actions (invite, read-only, remove, replace link, agent links) |
@@ -193,8 +195,66 @@ curl -s -X POST http://localhost:3000/mcp \
 | `PORT` | `3000` | Port to listen on |
 | `HOSTNAME` | unset | Bind address (`0.0.0.0` in Docker) |
 | `DATA_DIR` | `./data` | Folder for JSON documents (`/var/lib/patchwork` in Docker) |
-| `ROOT_TOKEN` | unset | Set to any secret string to turn on link sign-in |
-| `AUTH_TOKEN` | unset | Bearer token used by `bun run mcp` when auth is on |
+| `ROOT_TOKEN` | unset | Secret string to turn on link sign-in (required in `NODE_ENV=production` unless `PATCHWORK_ALLOW_OPEN=1`) |
+| `SEAL_KEY` | derived from `ROOT_TOKEN` | Independent secret for encrypting links in `data/members.json` so `ROOT_TOKEN` can be rotated safely |
+| `PATCHWORK_ALLOW_OPEN` | `0` | Set to `1` to explicitly allow unauthenticated mode when `NODE_ENV=production` |
+| `TRUST_PROXY` | `0` | Set to `1` behind Caddy/nginx/Fly/Cloudflare to trust `X-Forwarded-For` / `Proto` / `Host` |
+| `PUBLIC_ORIGIN` | unset | Canonical public origin (e.g. `https://app.example.com`) for `Origin` and `Secure` cookie checks |
+| `AUTH_TOKEN` | unset | Bearer token used by `bun run mcp` / `patchwork-mcp` when auth is on |
+
+### Declarative Collection Views & Rollups
+
+Instead of hand-coding pagination, search, sorting, and counters, declare `collectionViews` in `src/app/views.ts` and pass them to `createAppServer`:
+
+```ts
+export const APP_COLLECTION_VIEWS: CollectionViewDefinition[] = [
+  {
+    name: "checklist-page",
+    from: "checklist",
+    collection: "items",
+    filterParams: { done: "done" },
+    searchFields: ["text"],
+    sortBy: { field: "order", direction: "asc" },
+    paginate: { defaultLimit: 25, maxLimit: 100 },
+    rollups: {
+      doneCount: { op: "count", where: { done: true } },
+      remainingCount: { op: "count", where: { done: false } },
+    },
+  },
+];
+```
+
+Collection views automatically inherit `read`, `readItem`, and `capabilityField` rules from their source schema across SSR, `/ws`, and `/mcp`.
+
+### AI Agent Skill & Live MCP
+
+- **Built-in MCP guide:** Every connected MCP client receives automatic `instructions` on `initialize`, a live `patchwork://guide` resource, and a `patchwork-guide` prompt tailored to the caller's readable documents and schemas.
+- **Bundled developer skill:** [`skills/patchwork/SKILL.md`](skills/patchwork/SKILL.md) teaches AI coding agents how to build schemas, `collectionViews`, Light DOM components, and `patchwork/test` stories (preserved automatically in `bun create` projects).
+- **Live check from the terminal:**
+  ```bash
+  bun run mcp -- --url http://localhost:3000 --doctor
+  ```
+
+### Story Testing (`patchwork/test`)
+
+Write concise end-to-end human + AI agent + capability-holder tests without manual server plumbing:
+
+```ts
+import { createAppHarness } from "patchwork/test";
+
+const app = createAppHarness({ schemas: APP_SCHEMAS, docs: { workspace: { cards: [] }, checklist: { items: {} } }, rootToken: "secret" });
+const alice = await app.invite("Alice");
+const bot = await alice.asAgent("Helper");
+await bot.patch("checklist", [{ op: "add", path: "/items/a", value: { text: "Test", done: false, order: 1 } }]);
+await app.stop();
+```
+
+### Production & Reverse-Proxy Checklist
+
+- **Fail-closed auth:** Under `NODE_ENV=production`, Patchwork refuses to boot without `ROOT_TOKEN` unless `PATCHWORK_ALLOW_OPEN=1` is set explicitly.
+- **Safe key rotation:** Set `SEAL_KEY` independently of `ROOT_TOKEN` so rotating `ROOT_TOKEN` keeps existing member and agent links working.
+- **Behind Caddy / nginx / Fly / Cloudflare:** Set `TRUST_PROXY=1` and `PUBLIC_ORIGIN=https://your-app.example` so rate limiting uses real client IPs and `Origin` / `Secure` cookie checks match your public URL.
+- **Graceful shutdown:** `src/server.ts` installs `installGracefulShutdown(server)` to drain WebSockets, MCP SSE streams, and queued writes cleanly on `SIGTERM`/`SIGINT`.
 
 ### Project Files
 
@@ -203,47 +263,58 @@ data/                         # Your live JSON documents
   welcome.json                # Greeting & shared toast count
   checklist.json              # Shared checklist (items keyed by id)
   workspace.json              # Page layout linking cards with doc:// refs
+skills/
+  patchwork/SKILL.md          # Developer skill teaching AI agents how to build with patchwork
 src/
-  server.ts                   # Thin entrypoint wiring src/app/ into `patchwork`
+  server.ts                   # Thin entrypoint wiring src/app/ into `patchwork` + graceful shutdown
   app/                        # Your domain app
-    index.html                # Minimal page shell
-    styles.css                # Web Awesome base layout
-    client.ts                 # Browser startup (imports `patchwork/client`)
-    views.ts                  # APP_SCHEMAS + derived views (summary, checklist-page)
+    index.html                # Minimal page shell + live data-sync-state pill
+    styles.css                # Web Awesome base layout + sync pill states
+    client.ts                 # Browser startup (imports `patchwork/client`, handles doc-error)
+    views.ts                  # APP_SCHEMAS, declarative APP_COLLECTION_VIEWS, APP_VIEWS
     components/               # <hello-greeting>, <summary-bar>, <checklist-card>, <checklist-item>
   core/                       # Package source (exported as `patchwork`, removed by `bun create`)
     index.ts                  # Public server/shared package barrel (`patchwork`)
     mcp-bin.ts                # `patchwork-mcp` CLI entrypoint
+    mcp-cli.ts                # CLI flags (--url, --token, --code, --doctor) & stdio bridge
+    mcp-sessions.ts           # Stateful Mcp-Session-Id, GET /mcp SSE, live revocation & presence
+    mcp.ts                    # /mcp JSON-RPC handler (tools, templates, guide, prompts, expectedRev/dryRun)
     json-patch.ts             # RFC 6902 patch & diff helpers
+    fs-atomic.ts              # Atomic single/two-phase batch file writes & orphan .tmp sweep
     access.ts                 # Strict access rules, RolesSource, capability actors
     schema-types.ts           # Declarative schema & rule type definitions
-    schema.ts                 # Structural validation, policies, filtered MCP descriptions
-    affordances.ts            # Viewer-specific UI affordances (allowedMoves, canRemove, editableFields, canAdd*)
+    schema-describe.ts        # Rich MCP schema descriptions, instructions & patchwork://guide builder
+    schema.ts                 # Structural validation, boot validateSchemas(), derived policies
+    collection-views.ts       # Declarative filtered/searched/sorted/paginated views & rollups
+    affordances.ts            # Viewer-specific UI affordances (allowedMoves, canRemove, editableFields)
     rules-checks.ts           # Cross-doc ref, hasRole, and preventRemoveWhen guards
-    rules-effects.ts          # Server fills (sequence/secret/actor/copy/product/sum) & cross-doc numeric effects
-    rules-eval.ts             # Pre-apply stateful rule engine & row/affordance projection
-    store.ts                  # Atomic file store, multi-doc transactions, derived/query/viewer-scoped views
+    rules-effects.ts          # Server fills (sequence/secret/actor/copy/product/sum) & numeric effects
+    rules-eval.ts             # Unified pre-apply rule engine & row/affordance projection
+    store.ts                  # Atomic file store, multi-doc transactions, flush(), derived views
     doc-access.ts             # Unified auth, read/write, transaction, and workspace filtering pipeline
-    activity.ts               # Append-only audit log + live `activity` view
+    activity.ts               # Append-only audit log with startup hydration, rotation & `activity` view
     auth.ts                   # Trust rules & group actions
-    crypto.ts                 # Tokens, SHA-256, AES-GCM sealing, cookies
-    presence.ts               # Live transient presence projection
-    rate-limit.ts             # Optional IP failure rate limiter
-    auth-routes.ts            # /auth/* HTTP handlers & Origin check
-    ssr.ts                    # Light DOM server rendering
-    ws-hub.ts                 # Multiplexed /ws hub, per-socket projections, live role & guard resync
-    mcp.ts                    # /mcp HTTP endpoint + stdio bridge
+    crypto.ts                 # Tokens, SHA-256, decoupled SEAL_KEY AES-GCM sealing, cookies
+    presence.ts               # Combined WS + MCP live transient presence projection
+    proxy.ts                  # TRUST_PROXY / PUBLIC_ORIGIN IP, Secure cookie & Origin checks
+    rate-limit.ts             # Bounded TTL IP failure rate limiter (/auth, /mcp, /ws, capability codes)
+    auth-routes.ts            # /auth/* HTTP handlers & revoked note TTL consumption
+    ops.ts                    # Prod fail-closed guard, note TTL pruning, in-process SSR shell, drain
+    ssr.ts                    # Light DOM server rendering with data-rev & data-epoch
+    ws-hub.ts                 # Multiplexed /ws hub, per-socket queues, live role & capability revocation
     server.ts                 # createAppServer()
+    test-harness.ts           # `patchwork/test` createAppHarness() story harness
     client/
       index.ts                # Public browser package barrel (`patchwork/client`)
+      helpers.ts              # Pure helpers: emitDocPatch, readAffordances, getItemKey, buildAgentMcpConfig
       template.ts             # Reusable <template> helper
       dom-attrs.ts            # Safe attribute & doc:// ref helpers
-      dom-patch.ts            # RFC 6902 patch -> Light DOM applier (arrays & keyed maps)
-      dom-sync.ts             # Single-socket browser sync, backing-doc patches, ?code= forwarding
-      icons.ts                # Offline Lucide icon library for Web Awesome
+      dom-patch.ts            # Non-destructive RFC 6902 patch -> Light DOM applier
+      dom-sync.ts             # Multiplexed browser sync, pong watchdog, data-sync-state, doc-error
+      icons.ts                # Extensible core Lucide icons (`patchwork/client/icons`)
       members-card.ts         # <members-card> modal (`patchwork/client/members-card`)
       member-row.ts           # <member-row> slotted item
-      agent-row.ts            # <agent-row> slotted item
+      agent-row.ts            # <agent-row> slotted item with Copy MCP config
 ```
 
 ## License

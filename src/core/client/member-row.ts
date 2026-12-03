@@ -5,6 +5,7 @@ import { htmlTemplate } from "./template.ts";
 
 export type MemberRowAction =
   | { kind: "copy-link"; link: string; label: string }
+  | { kind: "copy-mcp-config"; link: string; label: string }
   | { kind: "replace-link"; targetId: string; targetName: string; isSelf: boolean }
   | { kind: "set-readonly"; targetId: string; targetName: string }
   | { kind: "clear-readonly"; targetId: string }

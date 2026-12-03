@@ -36,12 +36,17 @@ export interface MoveRule {
   stampField?: string;
 }
 
-export interface EditableWhenRule {
-  field: string;
-  equals?: ScalarValue;
-  in?: ReadonlyArray<ScalarValue>;
-  message?: string;
-}
+export type EditableWhenRule =
+  | {
+      where: WhereFilter;
+      message?: string;
+    }
+  | {
+      field: string;
+      equals?: ScalarValue;
+      in?: ReadonlyArray<ScalarValue>;
+      message?: string;
+    };
 
 export interface FieldRefRule {
   /** Target document name (e.g. "menu"). */
@@ -79,13 +84,15 @@ export interface RemoveGuard {
 }
 
 export interface NumericEffect {
-  on: "add" | "move";
+  on: "add" | "move" | "remove";
   /** For on: "move", match source status(es). */
   from?: string | string[];
   /** For on: "move", match destination status(es). */
   to?: string | string[];
   /** Status field name (defaults to the collection's move field or "status"). */
   statusField?: string;
+  /** Optional predicate the triggering item must satisfy for this effect to run. */
+  where?: WhereFilter;
   /** Optional nested array field to iterate (e.g. "lines"). */
   forEach?: string;
   targetDoc: string;

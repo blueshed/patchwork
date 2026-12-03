@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { createAppServer } from "patchwork";
 import { htmlTemplate, observeDomDocuments, registerLucideIcons } from "patchwork/client";
 import indexHtml from "./index.html";
-import { APP_SCHEMAS, APP_VIEWS } from "./views.ts";
+import { APP_COLLECTION_VIEWS, APP_SCHEMAS, APP_VIEWS } from "./views.ts";
 
 const cleanups: Array<() => void> = [];
 
@@ -54,6 +54,7 @@ function startApp(opts: { rootToken?: string | null; maxAuthFailuresPerMinute?: 
     dataDir,
     seedDir: opts.seedDir,
     views: APP_VIEWS,
+    collectionViews: APP_COLLECTION_VIEWS,
     schemas: APP_SCHEMAS,
     rootToken: opts.rootToken ?? null,
     maxAuthFailuresPerMinute: opts.maxAuthFailuresPerMinute,
@@ -262,8 +263,10 @@ describe("Patchwork end-to-end stories", () => {
     });
     const pageJson = JSON.parse(
       ((await pageRes.json()) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text,
-    ) as { total: number; items: Array<{ text: string }> };
+    ) as { total: number; doneCount: number; remainingCount: number; items: Array<{ text: string }> };
     expect(pageJson.total).toBe(1);
+    expect(pageJson.doneCount).toBe(0);
+    expect(pageJson.remainingCount).toBe(1);
     expect(pageJson.items[0]!.text).toBe("Ship release");
 
     await fetch(new URL("/mcp", server.url), {
@@ -305,12 +308,13 @@ describe("Patchwork end-to-end stories", () => {
     const scaffold = mkdtempSync(join(tmpdir(), "patchwork-scaffold-"));
     cleanups.push(() => rmSync(scaffold, { recursive: true, force: true }));
 
-    for (const name of ["src", "data", "package.json", "tsconfig.json", ".env.example", "todo.jsonl", "changelog.md"]) {
+    for (const name of ["src", "data", "skills", "package.json", "tsconfig.json", ".env.example", "todo.jsonl", "changelog.md", "jsr.json"]) {
       cpSync(join(repoRoot, name), join(scaffold, name), { recursive: true });
     }
     writeFileSync(join(scaffold, ".env.local"), "ROOT_TOKEN=secret\n");
 
     const pkgBefore = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
+      version: string;
       "bun-create": { preinstall: string; postinstall: string };
     };
     const pre = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].preinstall], { cwd: scaffold });
@@ -320,7 +324,10 @@ describe("Patchwork end-to-end stories", () => {
     expect(existsSync(join(scaffold, ".env.example"))).toBe(true);
     expect(existsSync(join(scaffold, "todo.jsonl"))).toBe(false);
     expect(existsSync(join(scaffold, "changelog.md"))).toBe(false);
+    expect(existsSync(join(scaffold, "jsr.json"))).toBe(false);
     expect(existsSync(join(scaffold, "src/app/views.ts"))).toBe(true);
+    expect(existsSync(join(scaffold, "skills/patchwork/SKILL.md"))).toBe(true);
+    expect(existsSync(join(scaffold, "skills/system"))).toBe(false);
 
     const post = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].postinstall], { cwd: scaffold });
     expect(post.exitCode).toBe(0);
@@ -338,6 +345,6 @@ describe("Patchwork end-to-end stories", () => {
     expect(pkgAfter.bin).toBeUndefined();
     expect(pkgAfter["bun-create"]).toBeUndefined();
     expect(pkgAfter.scripts.mcp).toBe("patchwork-mcp");
-    expect(pkgAfter.dependencies.patchwork).toBe("github:blueshed/patchwork");
+    expect(pkgAfter.dependencies.patchwork).toBe(`github:blueshed/patchwork#v${pkgBefore.version}`);
   });
 });

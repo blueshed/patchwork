@@ -17,7 +17,7 @@ import {
   type MembersDocument,
   type PresenceSnapshot,
 } from "./auth.ts";
-import { isRecord, type JsonPatchOperation } from "./json-patch.ts";
+import { applyPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
 import { collectGuardDocs } from "./rules-checks.ts";
 import { collectRuleDocs } from "./rules-effects.ts";
 import {
@@ -25,17 +25,17 @@ import {
   projectDocumentForActor,
   schemaNeedsPerSocketProjection,
 } from "./rules-eval.ts";
-import {
-  hasStatefulRules,
-  validatePatchWithSchema,
-  type DocumentSchema,
-  type DocumentSchemas,
-} from "./schema.ts";
+import type { DocumentSchema, DocumentSchemas } from "./schema.ts";
 import {
   parseDocTarget,
   type DocumentInfo,
   type JsonDocumentStore,
 } from "./store.ts";
+
+export interface PatchDocumentOptions {
+  expectedRev?: number;
+  dryRun?: boolean;
+}
 
 export interface DocAccessOptions {
   store: JsonDocumentStore;
@@ -118,6 +118,10 @@ export function createDocAccess(options: DocAccessOptions) {
     return deps ? [...deps] : [];
   }
 
+  function isCapabilityDoc(docName: string): boolean {
+    return capabilityDocNames.includes(docName);
+  }
+
   async function resolveCapability(code: string | null): Promise<Actor | null> {
     if (!code || capabilityDocNames.length === 0 || !schemas) return null;
     const docs: Record<string, unknown> = {};
@@ -129,6 +133,14 @@ export function createDocAccess(options: DocAccessOptions) {
       }
     }
     return resolveCapabilityActor(code, schemas, docs);
+  }
+
+  async function isCapabilityStillValid(actor: Actor | null): Promise<boolean> {
+    if (!isCapabilityActor(actor)) return true;
+    const cap = actor!.capability!;
+    const fresh = await resolveCapability(cap.code);
+    const next = fresh?.capability;
+    return Boolean(next && next.doc === cap.doc && next.collection === cap.collection && next.itemId === cap.itemId);
   }
 
   async function authenticateRequest(req: Request): Promise<Actor | null> {
@@ -247,9 +259,10 @@ export function createDocAccess(options: DocAccessOptions) {
     ]);
     assertCanRead(actor, target, membersDoc, roles);
 
-    const raw = await store.get(target, { actor, roles });
+    const authEnabled = Boolean(rootToken || isCapabilityActor(actor));
+    const raw = await store.get(target, { actor, roles, authEnabled });
     const schema = schemas?.[base];
-    if (schema && (rootToken || isCapabilityActor(actor))) {
+    if (schema && authEnabled) {
       const guardDocs = await readGuardDocs(schema);
       return projectDocumentForActor(base, schema, raw, actor, roles, guardDocs);
     }
@@ -275,74 +288,64 @@ export function createDocAccess(options: DocAccessOptions) {
     actor: Actor | null,
     doc: string,
     patch: JsonPatchOperation[],
+    patchOpts: PatchDocumentOptions = {},
   ): Promise<unknown> {
     const [membersDoc, roles] = await Promise.all([
       rootToken ? getMembersDoc() : Promise.resolve(null),
       resolveRoles(actor),
     ]);
     const enforceAuth = Boolean(rootToken || isCapabilityActor(actor));
-
     if (enforceAuth) {
-      authorizeWrite(actor, membersDoc, { kind: "doc-patch", doc, patch }, docPolicies, {
-        doc,
-        roles,
-      });
+      authorizeWrite(actor, membersDoc, { kind: "doc-patch", doc, patch }, docPolicies, { doc, roles });
     } else if (doc === MEMBERS_DOC) {
       throw new Error("Set ROOT_TOKEN to enable member management");
     }
 
+    const assertRev = () => {
+      if (patchOpts.expectedRev === undefined) return;
+      const currentRev = store.getRevision(doc);
+      if (currentRev !== patchOpts.expectedRev) {
+        throw new Error(`Revision conflict on "${doc}": expected rev ${patchOpts.expectedRev}, current rev is ${currentRev}`);
+      }
+    };
+
     const schema = schemas?.[doc];
     let updated: unknown;
-    if (schema && hasStatefulRules(schema)) {
+    let previewDocs: Record<string, unknown> | undefined;
+    if (schema) {
       const txDocs = collectRuleDocs(doc, schema, rolesSource);
       const memberNames = buildMemberNames(membersDoc);
       updated = await store.transaction(txDocs, async (tx) => {
         const snapshot: Record<string, unknown> = {};
         for (const name of txDocs) {
-          try {
-            snapshot[name] = await tx.get(name);
-          } catch {
-            if (name === doc) throw new Error(`Document "${doc}" not found`);
-          }
+          try { snapshot[name] = await tx.get(name); } catch { if (name === doc) throw new Error(`Document "${doc}" not found`); }
         }
+        assertRev();
         const { updatedDocs } = evaluateSchemaPatch({
-          docName: doc,
-          schema,
-          patch,
-          docs: snapshot,
-          actor: enforceAuth ? actor : undefined,
-          roles,
-          rolesSource,
-          memberNames,
-          schemas,
+          docName: doc, schema, patch, docs: snapshot,
+          actor: enforceAuth ? actor : undefined, roles, rolesSource, memberNames, schemas,
         });
-        for (const [name, nextVal] of Object.entries(updatedDocs)) {
-          tx.set(name, nextVal);
-        }
+        if (patchOpts.dryRun) { previewDocs = { ...snapshot, ...updatedDocs }; return updatedDocs[doc]; }
+        for (const [name, nextVal] of Object.entries(updatedDocs)) tx.set(name, nextVal);
         return updatedDocs[doc];
       });
+    } else if (patchOpts.expectedRev !== undefined || patchOpts.dryRun) {
+      updated = await store.transaction([doc], async (tx) => {
+        const current = await tx.get(doc);
+        assertRev();
+        const next = applyPatch(current, patch);
+        if (!patchOpts.dryRun) tx.set(doc, next);
+        return next;
+      });
     } else {
-      if (schema) {
-        validatePatchWithSchema(
-          doc,
-          schema,
-          patch,
-          enforceAuth ? actor : undefined,
-          membersDoc,
-          { doc, roles },
-        );
-      }
       updated = await store.patch(doc, patch);
     }
 
-    await recordActivity(
-      actor,
-      doc,
-      `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`,
-    );
-
+    if (!patchOpts.dryRun) {
+      await recordActivity(actor, doc, `patched ${doc} (${patch.length} op${patch.length === 1 ? "" : "s"})`);
+    }
     if (schema && enforceAuth) {
-      const guardDocs = await readGuardDocs(schema);
+      const guardDocs = previewDocs ?? (await readGuardDocs(schema));
       return projectDocumentForActor(doc, schema, updated, actor, roles, guardDocs);
     }
     return updated;
@@ -383,6 +386,8 @@ export function createDocAccess(options: DocAccessOptions) {
     listReadableDocs,
     needsPerSocketProjection,
     getGuardDependentDocs,
+    isCapabilityDoc,
+    isCapabilityStillValid,
     readDocument,
     createDocument,
     patchDocument,

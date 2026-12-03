@@ -127,12 +127,15 @@ export function isItemBlockedFromRemoval(
   return col.preventRemoveWhen.some((guard) => countGuardReferences(guard, itemKey, docs) > 0);
 }
 
-/** Collects unique document names referenced by `preventRemoveWhen` guards in a schema. */
+/** Collects unique document names needed to project truthful `canRemove` and `allowedMoves` affordances. */
 export function collectGuardDocs(schema: DocumentSchema | undefined): string[] {
   if (!schema?.collections) return [];
   const names = new Set<string>();
   for (const col of Object.values(schema.collections)) {
     for (const guard of col.preventRemoveWhen ?? []) names.add(guard.doc);
+    for (const effect of col.effects ?? []) {
+      if (effect.on === "move" || effect.on === "remove") names.add(effect.targetDoc);
+    }
   }
   return [...names].sort();
 }

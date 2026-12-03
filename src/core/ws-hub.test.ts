@@ -57,17 +57,22 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()!();
 });
 
-function startTestServer() {
-  const dir = mkdtempSync(join(tmpdir(), "patchwork-ws-"));
-  writeFileSync(
-    join(dir, "welcome.json"),
-    JSON.stringify({ greeting: "Hello", status: "Ready", toastCount: 0 }),
-  );
-  writeFileSync(
-    join(dir, "checklist.json"),
-    JSON.stringify({ title: "Tasks", items: { a: { text: "First", done: false, order: 1 } } }),
-  );
-  writeFileSync(join(dir, "workspace.json"), JSON.stringify({ cards: [] }));
+function startTestServer(existingDir?: string) {
+  const dir = existingDir ?? mkdtempSync(join(tmpdir(), "patchwork-ws-"));
+  if (!existingDir) {
+    writeFileSync(
+      join(dir, "welcome.json"),
+      JSON.stringify({ greeting: "Hello", status: "Ready", toastCount: 0 }),
+    );
+    writeFileSync(
+      join(dir, "checklist.json"),
+      JSON.stringify({ title: "Tasks", items: { a: { text: "First", done: false, order: 1 } } }),
+    );
+    writeFileSync(
+      join(dir, "workspace.json"),
+      JSON.stringify({ cards: [{ tag: "hello-greeting", ref: "doc://welcome" }] }),
+    );
+  }
 
   const server = createAppServer({
     html: indexHtml,
@@ -81,19 +86,23 @@ function startTestServer() {
 
   cleanups.push(() => {
     void server.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    if (!existingDir) rmSync(dir, { recursive: true, force: true });
   });
 
-  return server;
+  return { server, dir };
 }
 
 describe("WebSocket hub and dom-sync client", () => {
-  test("skips redundant snapshot when client already has the current SSR revision", async () => {
-    const server = startTestServer();
+  test("skips redundant snapshot only when both SSR rev and serverEpoch match", async () => {
+    const { server, dir } = startTestServer();
     const wsUrl = server.url.toString().replace(/^http/, "ws") + "ws";
 
     const ssrRes = await fetch(server.url);
     expect(ssrRes.status).toBe(200);
+    const ssrHtml = await ssrRes.text();
+    const epochMatch = ssrHtml.match(/data-epoch="([^"]+)"/);
+    expect(epochMatch).not.toBeNull();
+    const epoch1 = epochMatch![1]!;
 
     const received: Array<Record<string, unknown>> = [];
     const ws = new WebSocket(wsUrl);
@@ -102,20 +111,43 @@ describe("WebSocket hub and dom-sync client", () => {
     await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
     ws.onmessage = (e) => received.push(JSON.parse(String(e.data)) as Record<string, unknown>);
 
-    ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 1 }));
+    // Matching rev + epoch skips redundant snapshot
+    ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 1, epoch: epoch1 }));
     ws.send(JSON.stringify({ type: "ping" }));
     await Bun.sleep(50);
-
     expect(received).toEqual([{ type: "pong" }]);
 
-    ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 0 }));
+    // Stale epoch (e.g. after server restart where rev reset to 1) MUST send a fresh snapshot
+    received.length = 0;
+    ws.send(JSON.stringify({ type: "subscribe", doc: "welcome", rev: 1, epoch: "old-epoch-000" }));
     await Bun.sleep(50);
+    const snap = received.find((m) => m.type === "patch" && m.doc === "welcome");
+    expect(snap).toBeDefined();
+    expect(snap!.epoch).toBe(epoch1);
 
-    expect(received.some((m) => m.type === "patch" && m.doc === "welcome")).toBe(true);
+    // Simulate a server restart on the same dataDir with updated disk content
+    writeFileSync(
+      join(dir, "welcome.json"),
+      JSON.stringify({ greeting: "After Restart", status: "Ready", toastCount: 5 }),
+    );
+    const { server: server2 } = startTestServer(dir);
+    await fetch(server2.url); // warms rev=1 under new epoch2
+    const ws2Url = server2.url.toString().replace(/^http/, "ws") + "ws";
+    const card = new FakeSyncElement("hello-greeting");
+    card.setAttribute("data-rev", "1");
+    card.setAttribute("data-epoch", epoch1);
+
+    const client2 = createDomSyncClient(ws2Url);
+    cleanups.push(() => client2.close());
+    client2.attach(card as unknown as SyncTarget, "welcome");
+    await Bun.sleep(80);
+
+    expect(card.getAttribute("greeting")).toBe("After Restart");
+    expect(card.getAttribute("data-epoch")).not.toBe(epoch1);
   });
 
   test("syncs two browser clients live over a single multiplexed socket", async () => {
-    const server = startTestServer();
+    const { server } = startTestServer();
     const wsUrl = server.url.toString().replace(/^http/, "ws") + "ws";
 
     const aliceCard = new FakeSyncElement("hello-greeting");
@@ -141,8 +173,36 @@ describe("WebSocket hub and dom-sync client", () => {
     expect(bobSummary.getAttribute("toast-count")).toBe("1");
   });
 
+  test("reconnects via pong timeout watchdog when a half-open socket stops answering pings", async () => {
+    let connections = 0;
+    const silentServer = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response("ok");
+      },
+      websocket: {
+        open() { connections += 1; },
+        message() { /* intentionally ignore ping to simulate half-open socket */ },
+      },
+    });
+    cleanups.push(() => { void silentServer.stop(true); });
+
+    const wsUrl = silentServer.url.toString().replace(/^http/, "ws");
+    const client = createDomSyncClient(wsUrl, {
+      pingIntervalMs: 25,
+      pongTimeoutMs: 30,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 60,
+    });
+    cleanups.push(() => client.close());
+
+    await Bun.sleep(160);
+    expect(connections).toBeGreaterThanOrEqual(2);
+  });
+
   test("blocks cross-origin WebSocket upgrades with 403", async () => {
-    const server = startTestServer();
+    const { server } = startTestServer();
     const res = await fetch(new URL("/ws", server.url), {
       headers: {
         origin: "https://evil.example",
@@ -529,5 +589,41 @@ describe("WebSocket hub and dom-sync client", () => {
       patch: Array<{ op: string; path: string; value?: unknown }>;
     };
     expect(unblockedUpdate?.patch).toContainEqual({ op: "replace", path: "/items/cro/canRemove", value: true });
+
+    // Rapid burst of updates to projected "menu" stays strictly ordered and matches server state
+    const menuEl = new FakeSyncElement("menu-card");
+    const menuClient = createDomSyncClient(wsUrl, {
+      headers: { authorization: `Bearer ${rootToken}`, origin: server.url.origin },
+    });
+    cleanups.push(() => menuClient.close());
+    menuClient.attach(menuEl as unknown as SyncTarget, "menu");
+    await Bun.sleep(60);
+
+    for (const stock of [4, 5, 6, 7, 8, 9, 10]) {
+      menuClient.sendPatch("menu", [{ op: "replace", path: "/items/cro/stock", value: stock }]);
+    }
+    await Bun.sleep(120);
+    expect(menuEl.children[0]?.getAttribute("stock")).toBe("10");
+
+    // Concurrent HTTP burst also converges to exact final server value with zero diff corruption
+    await Promise.all(
+      [11, 12, 13, 14, 15].map((stock) =>
+        callPatch("menu", [{ op: "replace", path: "/items/cro/stock", value: stock }]),
+      ),
+    );
+    await Bun.sleep(100);
+    const readRes = await fetch(new URL("/mcp", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${rootToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_document", arguments: { doc: "menu" } },
+      }),
+    });
+    const readBody = (await readRes.json()) as { result: { content: Array<{ text: string }> } };
+    const serverMenu = JSON.parse(readBody.result.content[0]!.text) as { items: { cro: { stock: number } } };
+    expect(menuEl.children[0]?.getAttribute("stock")).toBe(String(serverMenu.items.cro.stock));
   });
 });

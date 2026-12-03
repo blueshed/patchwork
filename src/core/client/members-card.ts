@@ -9,6 +9,7 @@ import "./agent-row.ts";
 import { renderClosedPage, type AppToastDetail } from "./dom-sync.ts";
 import "./member-row.ts";
 import type { MemberRowAction } from "./member-row.ts";
+import { buildAgentMcpConfig } from "./helpers.ts";
 import { htmlTemplate } from "./template.ts";
 
 interface PendingReasonAction {
@@ -208,6 +209,16 @@ export class MembersCard extends HTMLElement {
       case "copy-link":
         await this.copyLink(action.link, action.label);
         return;
+      case "copy-mcp-config": {
+        const config = buildAgentMcpConfig(location.origin, action.link, action.label);
+        try {
+          await navigator.clipboard.writeText(config);
+          this.toast(`Copied MCP config for "${action.label}"`, "success", "terminal");
+        } catch {
+          this.toast(config, "neutral", "terminal");
+        }
+        return;
+      }
       case "replace-link": {
         const res = await this.runAction({ kind: "replace-link", targetId: action.targetId });
         if (res.ok && res.link) {

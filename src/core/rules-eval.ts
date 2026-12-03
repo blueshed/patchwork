@@ -8,7 +8,14 @@ import {
   validateItemFieldRules,
   type FieldCheckContext,
 } from "./rules-checks.ts";
-import { applyItemFills, applyNumericEffects, computeNextSequence } from "./rules-effects.ts";
+import {
+  applyItemFills,
+  applyNestedArrayFills,
+  applyNumericEffects,
+  computeNextSequence,
+  recomputeDerivedFills,
+  recomputeRowComputedFills,
+} from "./rules-effects.ts";
 import { validateDocumentWithSchema, validateFieldValue, validateItemObject } from "./schema.ts";
 import type { CollectionSchema, DocumentSchema, DocumentSchemas, FieldSchema, PatchOp } from "./schema-types.ts";
 
@@ -104,6 +111,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
       }
       if (op.op !== "test") {
+        if (field.fill) throw new Error(field.fillMessage ?? `${top} is the server's to fill`);
         if (field.immutable && rootDoc[top] !== undefined) {
           throw new Error(immutableMsg(field.immutable, `Field "${op.path}" cannot be changed`));
         }
@@ -119,6 +127,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         validateFieldRules(top, field, op.value, fieldCheckCtx);
       }
       workDocs[docName] = applyPatch(rootDoc, [op]);
+      if (op.op !== "test") {
+        recomputeRowComputedFills(fields, workDocs[docName] as Record<string, unknown>);
+      }
       continue;
     }
 
@@ -143,7 +154,8 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           if (col.kind === "keyed" && existingItem !== undefined && colHasProtectedFields(col)) {
             throw new Error(`Item "${itemKey}" already exists in "${docName}/${top}"`);
           }
-          assertWrite(col.add ?? col.write ?? schema.write, actor, itemCtx, op.path);
+          const addCtx: AccessContext = { ...itemCtx, item: existingItem ?? (isRecord(op.value) ? op.value : undefined) };
+          assertWrite(col.add ?? col.write ?? schema.write, actor, addCtx, op.path);
           validateItemObject(op.path, col.fields, op.value, col.nested, true);
           validateItemFieldRules(col, op.value as Record<string, unknown>, fieldCheckCtx);
           const filledItem = applyItemFills(col, existingItems, op.value as Record<string, unknown>, workDocs, actor ?? null);
@@ -163,6 +175,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
           assertWrite(col.remove ?? col.write ?? schema.write, actor, itemCtx, op.path);
           checkRemoveGuards(col, itemKey, existingItem, workDocs);
+          if (existingItem) {
+            applyNumericEffects(col, { kind: "remove" }, existingItem, workDocs, mutatedDocs);
+          }
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "move") {
           if (col.kind !== "array" || col.allowMove === false) {
@@ -172,7 +187,8 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           if (fromTokens.length !== 2 || fromTokens[0] !== top) {
             throw new Error(`Cannot move from "${op.from}" into "${op.path}" in "${docName}"`);
           }
-          assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          const fromItem = getItemByKey(col, colVal, fromTokens[1]!);
+          assertWrite(col.write ?? schema.write, actor, { ...itemCtx, item: fromItem ?? existingItem }, op.path);
           workDocs[docName] = applyPatch(rootDoc, [op]);
         } else if (op.op === "test") {
           validateItemObject(op.path, col.fields, op.value, col.nested, false);
@@ -194,8 +210,10 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
             throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${fieldName}" cannot be changed`));
           }
           if (op.op !== "test") assertWrite(col.write ?? schema.write, actor, itemCtx, op.path);
+          let nextOp: JsonPatchOperation = op;
           if ((op.op === "add" || op.op === "replace") && Array.isArray(op.value)) {
-            for (const el of op.value) {
+            const filledArr = applyNestedArrayFills(nestedSchema, op.value, workDocs, actor ?? null);
+            for (const el of filledArr) {
               if (!isRecord(el)) continue;
               for (const [nfName, nf] of Object.entries(nestedSchema.fields)) {
                 if ((nf.ref || nf.hasRole) && el[nfName] !== undefined) {
@@ -203,8 +221,13 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
                 }
               }
             }
+            nextOp = { op: op.op, path: op.path, value: filledArr };
           }
-          workDocs[docName] = applyPatch(rootDoc, [op]);
+          workDocs[docName] = applyPatch(rootDoc, [nextOp]);
+          if (op.op !== "test") {
+            const updatedItem = getItemByKey(col, (workDocs[docName] as Record<string, unknown>)[top], itemKey);
+            if (updatedItem) recomputeDerivedFills(col, updatedItem);
+          }
           continue;
         }
 
@@ -264,6 +287,8 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           validateFieldRules(fieldName, field, op.value, fieldCheckCtx);
         }
         workDocs[docName] = applyPatch(rootDoc, [op]);
+        const updatedItem = getItemByKey(col, (workDocs[docName] as Record<string, unknown>)[top], itemKey);
+        if (updatedItem) recomputeDerivedFills(col, updatedItem);
         continue;
       }
 

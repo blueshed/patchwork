@@ -1,12 +1,10 @@
-import { matchesAccessRule, type AccessContext, type AccessRule, type DocPolicies } from "./access.ts";
-import type { Actor, MembersDocument } from "./auth.ts";
-import { isRecord, parsePointer, type JsonPatchOperation } from "./json-patch.ts";
+import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
+import { isRecord, VALID_DOC_NAME } from "./json-patch.ts";
 import type {
   DocumentSchema,
   DocumentSchemas,
   FieldSchema,
   NestedCollectionSchema,
-  PatchOp,
 } from "./schema-types.ts";
 import type { DocumentValidator } from "./store.ts";
 
@@ -29,17 +27,6 @@ export type {
   ScalarValue,
   WhereFilter,
 } from "./schema-types.ts";
-
-function checkWriteRule(
-  rule: AccessRule | undefined,
-  actor: Actor | null | undefined,
-  ctx: AccessContext,
-  pathLabel: string,
-): void {
-  if (actor !== undefined && !matchesAccessRule(rule, actor, ctx)) {
-    throw new Error(`Write access denied for path "${pathLabel}"`);
-  }
-}
 
 export function validateFieldValue(path: string, field: FieldSchema, value: unknown): void {
   if (typeof value !== field.type) throw new Error(`Field "${path}" must be a ${field.type}`);
@@ -120,7 +107,6 @@ export function validateDocumentWithSchema(docName: string, schema: DocumentSche
       throw new Error(`Path "/${key}" is not declared in schema for "${docName}"`);
     }
   }
-
   for (const [key, field] of Object.entries(fields)) {
     const val = value[key];
     if (val === undefined) {
@@ -129,15 +115,12 @@ export function validateDocumentWithSchema(docName: string, schema: DocumentSche
     }
     validateFieldValue(`/${key}`, field, val);
   }
-
   for (const [key, col] of Object.entries(collections)) {
     const val = value[key];
     if (val === undefined) continue;
     if (col.kind === "array") {
       if (!Array.isArray(val)) throw new Error(`Collection "/${key}" in "${docName}" must be an array`);
-      for (let i = 0; i < val.length; i++) {
-        validateItemObject(`/${key}/${i}`, col.fields, val[i], col.nested);
-      }
+      for (let i = 0; i < val.length; i++) validateItemObject(`/${key}/${i}`, col.fields, val[i], col.nested);
     } else {
       if (!isRecord(val)) throw new Error(`Collection "/${key}" in "${docName}" must be an object keyed by id`);
       for (const [itemId, item] of Object.entries(val)) {
@@ -152,141 +135,204 @@ export function validatorFromSchema(docName: string, schema: DocumentSchema): Do
   return (value) => validateDocumentWithSchema(docName, schema, value);
 }
 
-function fieldHasStatefulRule(field: FieldSchema): boolean {
-  return Boolean(
-    field.immutable ||
-      field.editableWhen ||
-      field.fill ||
-      field.moves?.length ||
-      field.ref ||
-      field.hasRole,
-  );
-}
-
-export function hasStatefulRules(schema: DocumentSchema): boolean {
-  for (const field of Object.values(schema.fields ?? {})) {
-    if (fieldHasStatefulRule(field)) return true;
-  }
-  for (const col of Object.values(schema.collections ?? {})) {
-    if (
-      col.add ||
-      col.remove ||
-      col.readItem ||
-      col.capabilityField ||
-      col.effects?.length ||
-      col.preventRemoveWhen?.length ||
-      col.nested
-    ) {
-      return true;
-    }
-    for (const field of Object.values(col.fields)) {
-      if (fieldHasStatefulRule(field)) return true;
-    }
-  }
-  return false;
-}
-
-export function validatePatchWithSchema(
-  docName: string,
-  schema: DocumentSchema,
-  patch: JsonPatchOperation[],
-  actor?: Actor | null,
-  _membersDoc?: MembersDocument | null,
-  ctx: AccessContext = {},
+function assertPartyFieldsExist(
+  rule: AccessRule | undefined,
+  fields: Record<string, FieldSchema>,
+  context: string,
 ): void {
-  const fields = schema.fields ?? {};
-  const collections = schema.collections ?? {};
-
-  for (const op of patch) {
-    const tokens = parsePointer(op.path);
-    if (tokens.length === 0) {
-      throw new Error(`Root "${op.op}" at "" is not allowed on schema-declared document "${docName}"`);
+  if (!rule || typeof rule === "string" || Array.isArray(rule)) return;
+  if ("party" in rule) {
+    if (!(rule.party in fields)) {
+      throw new Error(`Schema ${context}: { party: "${rule.party}" } references unknown field "${rule.party}"`);
     }
-    const top = tokens[0]!;
+    return;
+  }
+  if ("any" in rule) {
+    for (const sub of rule.any) assertPartyFieldsExist(sub, fields, context);
+  }
+}
 
-    // Top-level scalar field: /<field>
-    if (top in fields) {
-      if (tokens.length !== 1) throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
-      const field = fields[top]!;
-      const allowedOps =
-        field.ops ?? (field.required ? (["add", "replace", "test"] as PatchOp[]) : (["add", "replace", "remove", "test"] as PatchOp[]));
-      if (!allowedOps.includes(op.op)) {
-        throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+function checkFieldDefinition(
+  docName: string,
+  path: string,
+  field: FieldSchema,
+  siblings: Record<string, FieldSchema>,
+  nestedCols: Record<string, NestedCollectionSchema> | undefined,
+  schemas: DocumentSchemas,
+  rolesSource: RolesSource | undefined,
+): void {
+  const ctx = `"${docName}" field "${path}"`;
+  if (field.min !== undefined && field.max !== undefined && field.min > field.max) {
+    throw new Error(`Schema ${ctx}: min (${field.min}) cannot exceed max (${field.max})`);
+  }
+  if (field.enum) {
+    for (const v of field.enum) {
+      if (typeof v !== field.type) {
+        throw new Error(`Schema ${ctx}: enum value "${String(v)}" does not match type "${field.type}"`);
       }
-      checkWriteRule(field.write ?? schema.write, actor, { ...ctx, doc: docName }, op.path);
-      if (op.op === "add" || op.op === "replace" || op.op === "test") validateFieldValue(op.path, field, op.value);
-      continue;
+    }
+  }
+  assertPartyFieldsExist(field.write, siblings, ctx);
+  if (field.editableWhen) {
+    const keys = "where" in field.editableWhen ? Object.keys(field.editableWhen.where) : [field.editableWhen.field];
+    for (const k of keys) {
+      if (!(k in siblings)) throw new Error(`Schema ${ctx}: editableWhen references unknown field "${k}"`);
+    }
+  }
+  if (field.fill) {
+    const f = field.fill;
+    if (f.kind === "initial") {
+      if (typeof f.value !== field.type) throw new Error(`Schema ${ctx}: initial fill value does not match type "${field.type}"`);
+      if (field.enum && !field.enum.includes(f.value)) throw new Error(`Schema ${ctx}: initial fill "${String(f.value)}" is not in enum`);
+    } else if (f.kind === "sequence" && field.type !== "number") {
+      throw new Error(`Schema ${ctx}: sequence fill requires type "number"`);
+    } else if ((f.kind === "secret" || f.kind === "actor") && field.type !== "string") {
+      throw new Error(`Schema ${ctx}: ${f.kind} fill requires type "string"`);
+    } else if (f.kind === "copy") {
+      if (!(f.keyField in siblings)) throw new Error(`Schema ${ctx}: copy fill keyField "${f.keyField}" does not exist`);
+      const srcSchema = schemas[f.fromDoc];
+      if (srcSchema) {
+        const srcCol = srcSchema.collections?.[f.fromCollection];
+        if (!srcCol || srcCol.kind !== "keyed") {
+          throw new Error(`Schema ${ctx}: copy fill target "${f.fromDoc}/${f.fromCollection}" must be a keyed collection`);
+        }
+        if (!(f.fromField in srcCol.fields)) {
+          throw new Error(`Schema ${ctx}: copy fill fromField "${f.fromField}" not found in "${f.fromDoc}/${f.fromCollection}"`);
+        }
+      }
+    } else if (f.kind === "sum") {
+      if (field.type !== "number") throw new Error(`Schema ${ctx}: sum fill requires type "number"`);
+      const targetNested = nestedCols?.[f.arrayField];
+      if (!targetNested) throw new Error(`Schema ${ctx}: sum fill arrayField "${f.arrayField}" not found in nested collections`);
+      if (targetNested.fields[f.itemField]?.type !== "number") {
+        throw new Error(`Schema ${ctx}: sum fill itemField "${f.itemField}" must be a number field in "${f.arrayField}"`);
+      }
+    } else if (f.kind === "product") {
+      if (field.type !== "number") throw new Error(`Schema ${ctx}: product fill requires type "number"`);
+      if (siblings[f.leftField]?.type !== "number" || siblings[f.rightField]?.type !== "number") {
+        throw new Error(`Schema ${ctx}: product fill requires numeric fields "${f.leftField}" and "${f.rightField}"`);
+      }
+    }
+  }
+  if (field.moves?.length) {
+    if (field.type !== "string") throw new Error(`Schema ${ctx}: moves require type "string"`);
+    for (const move of field.moves) {
+      assertPartyFieldsExist(move.by, siblings, `${ctx} move to "${move.to}"`);
+      if (field.enum) {
+        if (!field.enum.includes(move.to)) throw new Error(`Schema ${ctx}: move destination "${move.to}" is not in enum`);
+        for (const fromVal of Array.isArray(move.from) ? move.from : [move.from]) {
+          if (fromVal !== "*" && !field.enum.includes(fromVal)) throw new Error(`Schema ${ctx}: move source "${fromVal}" is not in enum`);
+        }
+      }
+      if (move.stampField && siblings[move.stampField]?.type !== "number") {
+        throw new Error(`Schema ${ctx}: move stampField "${move.stampField}" must be a number field`);
+      }
+    }
+  }
+  if (field.ref) {
+    if (field.type !== "string") throw new Error(`Schema ${ctx}: ref requires type "string"`);
+    const refSchema = schemas[field.ref.doc];
+    if (refSchema) {
+      const refCol = refSchema.collections?.[field.ref.collection];
+      if (!refCol || refCol.kind !== "keyed") {
+        throw new Error(`Schema ${ctx}: ref target "${field.ref.doc}/${field.ref.collection}" must be a keyed collection`);
+      }
+      for (const wk of Object.keys(field.ref.where ?? {})) {
+        if (!(wk in refCol.fields)) {
+          throw new Error(`Schema ${ctx}: ref where field "${wk}" not found in "${field.ref.doc}/${field.ref.collection}"`);
+        }
+      }
+    }
+  }
+  if (field.hasRole) {
+    if (field.type !== "string") throw new Error(`Schema ${ctx}: hasRole requires type "string"`);
+    if (!rolesSource) throw new Error(`Schema ${ctx}: declares hasRole but no rolesSource is configured`);
+  }
+}
+
+/** Boot-time self-check verifying internal and cross-document schema references. */
+export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSource): void {
+  if (rolesSource && rolesSource.doc in schemas) {
+    const roleCol = schemas[rolesSource.doc]!.collections?.[rolesSource.collection];
+    if (!roleCol) throw new Error(`rolesSource collection "${rolesSource.doc}/${rolesSource.collection}" not found in schemas`);
+    for (const key of [rolesSource.memberField, rolesSource.roleField, rolesSource.rolesField]) {
+      if (key && !(key in roleCol.fields)) {
+        throw new Error(`rolesSource field "${key}" not found in "${rolesSource.doc}/${rolesSource.collection}"`);
+      }
+    }
+  }
+
+  for (const [docName, schema] of Object.entries(schemas)) {
+    if (!VALID_DOC_NAME.test(docName)) throw new Error(`Invalid schema document name "${docName}"`);
+    const topFields = schema.fields ?? {};
+    assertPartyFieldsExist(schema.write, topFields, `"${docName}"`);
+    for (const [name, field] of Object.entries(topFields)) {
+      checkFieldDefinition(docName, `/${name}`, field, topFields, undefined, schemas, rolesSource);
     }
 
-    // Collection: /<collection>/...
-    if (top in collections) {
-      const col = collections[top]!;
-      if (tokens.length === 1) throw new Error(`Replacing whole collection "${op.path}" is not allowed in "${docName}"`);
-      const itemKey = tokens[1]!;
-      if (col.kind === "array" && itemKey !== "-" && !/^(?:0|[1-9][0-9]*)$/.test(itemKey)) {
-        throw new Error(`Invalid array index "${itemKey}" in path "${op.path}"`);
-      }
-      const itemCtx: AccessContext = { ...ctx, doc: docName, collection: top, itemId: itemKey };
-
-      // Whole item: /<collection>/<key>
-      if (tokens.length === 2) {
-        if (op.op === "add") {
-          checkWriteRule(col.add ?? col.write ?? schema.write, actor, itemCtx, op.path);
-          if (col.allowAdd === false) throw new Error(`Adding items at "${op.path}" is not allowed in "${docName}"`);
-          validateItemObject(op.path, col.fields, op.value, col.nested);
-        } else if (op.op === "replace") {
-          checkWriteRule(col.write ?? schema.write, actor, itemCtx, op.path);
-          validateItemObject(op.path, col.fields, op.value, col.nested);
-        } else if (op.op === "remove") {
-          checkWriteRule(col.remove ?? col.write ?? schema.write, actor, itemCtx, op.path);
-          if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
-        } else if (op.op === "move") {
-          checkWriteRule(col.write ?? schema.write, actor, itemCtx, op.path);
-          if (col.kind !== "array" || col.allowMove === false) {
-            throw new Error(`Operation "move" is not allowed on "${op.path}" in "${docName}"`);
-          }
-          const fromTokens = parsePointer(op.from);
-          if (fromTokens.length !== 2 || fromTokens[0] !== top) {
-            throw new Error(`Cannot move from "${op.from}" into "${op.path}" in "${docName}"`);
-          }
-        } else if (op.op === "test") {
-          validateItemObject(op.path, col.fields, op.value, col.nested);
-        } else {
-          throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
+    for (const [colName, col] of Object.entries(schema.collections ?? {})) {
+      const colCtx = `"${docName}" collection "${colName}"`;
+      if (col.capabilityField) {
+        if (col.kind !== "keyed") throw new Error(`Schema ${colCtx}: capabilityField requires kind "keyed"`);
+        if (col.fields[col.capabilityField]?.type !== "string") {
+          throw new Error(`Schema ${colCtx}: capabilityField "${col.capabilityField}" must be a string field`);
         }
-        continue;
       }
-
-      // Item field: /<collection>/<key>/<field>
-      if (tokens.length === 3) {
-        const fieldName = tokens[2]!;
-        if (col.nested && fieldName in col.nested) {
-          const nestedSchema = col.nested[fieldName]!;
-          if (nestedSchema.immutable) {
-            throw new Error(typeof nestedSchema.immutable === "string" ? nestedSchema.immutable : `Nested collection "${op.path}" cannot be changed`);
-          }
-          checkWriteRule(col.write ?? schema.write, actor, itemCtx, op.path);
-          if (op.op === "add" || op.op === "replace" || op.op === "test") {
-            validateNestedArray(op.path, nestedSchema, op.value);
-          }
-          continue;
-        }
-        if (!(fieldName in col.fields)) throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
-        const field = col.fields[fieldName]!;
-        const allowedOps =
-          field.ops ?? (field.required ? (["add", "replace", "test"] as PatchOp[]) : (["add", "replace", "remove", "test"] as PatchOp[]));
-        if (!allowedOps.includes(op.op)) {
-          throw new Error(`Operation "${op.op}" is not allowed on path "${op.path}" in "${docName}"`);
-        }
-        checkWriteRule(field.write ?? col.write ?? schema.write, actor, itemCtx, op.path);
-        if (op.op === "add" || op.op === "replace" || op.op === "test") validateFieldValue(op.path, field, op.value);
-        continue;
+      for (const rule of [col.write, col.add, col.remove, col.readItem]) assertPartyFieldsExist(rule, col.fields, colCtx);
+      for (const [fName, field] of Object.entries(col.fields)) {
+        checkFieldDefinition(docName, `/${colName}/*/${fName}`, field, col.fields, col.nested, schemas, rolesSource);
       }
-
-      throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
+      for (const [nName, nested] of Object.entries(col.nested ?? {})) {
+        if (nested.minItems !== undefined && nested.maxItems !== undefined && nested.minItems > nested.maxItems) {
+          throw new Error(`Schema ${colCtx} nested "${nName}": minItems cannot exceed maxItems`);
+        }
+        for (const [nfName, nf] of Object.entries(nested.fields)) {
+          checkFieldDefinition(docName, `/${colName}/*/${nName}/*/${nfName}`, nf, nested.fields, undefined, schemas, rolesSource);
+        }
+      }
+      for (const eff of col.effects ?? []) {
+        const srcFields = eff.forEach ? col.nested?.[eff.forEach]?.fields : col.fields;
+        if (!srcFields) throw new Error(`Schema ${colCtx}: effect forEach "${eff.forEach}" not found in nested collections`);
+        if (!(eff.keyField in srcFields)) throw new Error(`Schema ${colCtx}: effect keyField "${eff.keyField}" does not exist`);
+        if (typeof eff.delta === "object" && srcFields[eff.delta.field]?.type !== "number") {
+          throw new Error(`Schema ${colCtx}: effect delta field "${eff.delta.field}" must be a number field`);
+        }
+        if (eff.on === "move" && eff.statusField && !(eff.statusField in col.fields)) {
+          throw new Error(`Schema ${colCtx}: effect statusField "${eff.statusField}" does not exist`);
+        }
+        for (const wk of Object.keys(eff.where ?? {})) {
+          if (!(wk in col.fields)) throw new Error(`Schema ${colCtx}: effect where field "${wk}" does not exist`);
+        }
+        if (eff.min !== undefined && eff.max !== undefined && eff.min > eff.max) {
+          throw new Error(`Schema ${colCtx}: effect min (${eff.min}) cannot exceed max (${eff.max})`);
+        }
+        const targetSchema = schemas[eff.targetDoc];
+        if (targetSchema) {
+          const tCol = targetSchema.collections?.[eff.targetCollection];
+          if (!tCol || tCol.kind !== "keyed") {
+            throw new Error(`Schema ${colCtx}: effect target "${eff.targetDoc}/${eff.targetCollection}" must be a keyed collection`);
+          }
+          if (tCol.fields[eff.targetField]?.type !== "number") {
+            throw new Error(`Schema ${colCtx}: effect targetField "${eff.targetField}" must be a number field in "${eff.targetDoc}/${eff.targetCollection}"`);
+          }
+        }
+      }
+      for (const guard of col.preventRemoveWhen ?? []) {
+        const refSchema = schemas[guard.doc];
+        if (!refSchema) continue;
+        const refCol = refSchema.collections?.[guard.collection];
+        if (!refCol) throw new Error(`Schema ${colCtx}: preventRemoveWhen collection "${guard.doc}/${guard.collection}" not found`);
+        const keySource = guard.forEach ? refCol.nested?.[guard.forEach]?.fields : refCol.fields;
+        if (!keySource || !(guard.keyField in keySource)) {
+          throw new Error(`Schema ${colCtx}: preventRemoveWhen keyField "${guard.keyField}" not found in "${guard.doc}/${guard.collection}"`);
+        }
+        for (const wk of Object.keys(guard.where ?? {})) {
+          if (!(wk in refCol.fields)) {
+            throw new Error(`Schema ${colCtx}: preventRemoveWhen where field "${wk}" not found in "${guard.doc}/${guard.collection}"`);
+          }
+        }
+      }
     }
-
-    throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
   }
 }
 
@@ -303,29 +349,4 @@ export function policiesFromSchemas(schemas: DocumentSchemas, extra?: DocPolicie
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-export function describeSchemasForMcp(schemas: DocumentSchemas, allowedDocs?: ReadonlySet<string>): string {
-  const entries = Object.entries(schemas).filter(([docName]) => !allowedDocs || allowedDocs.has(docName));
-  if (entries.length === 0) return "";
-
-  const lines: string[] = ["Declared documents and editable paths:"];
-  for (const [docName, schema] of entries) {
-    const parts: string[] = [];
-    for (const [name, f] of Object.entries(schema.fields ?? {})) {
-      parts.push(`/${name} (${f.type}${f.required ? ", required" : ""})`);
-    }
-    for (const [name, c] of Object.entries(schema.collections ?? {})) {
-      const itemFields = Object.entries(c.fields)
-        .filter(([, f]) => !f.fill)
-        .map(([k, f]) => `${k}:${f.enum ? f.enum.join("|") : f.type}`);
-      for (const [nk, n] of Object.entries(c.nested ?? {})) {
-        const nf = Object.entries(n.fields).filter(([, f]) => !f.fill).map(([k, f]) => `${k}:${f.type}`).join(", ");
-        itemFields.push(`${nk}:[{ ${nf} }]`);
-      }
-      const seg = c.kind === "keyed" ? "<id>" : "<index>";
-      parts.push(`/${name}/${seg} { ${itemFields.join(", ")} }`);
-    }
-    const desc = schema.description ? ` — ${schema.description}` : "";
-    lines.push(`- ${docName}${desc}: ${parts.join("; ")}`);
-  }
-  return lines.join("\n");
-}
+export { describeSchemasForMcp } from "./schema-describe.ts";

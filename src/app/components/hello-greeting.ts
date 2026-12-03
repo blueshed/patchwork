@@ -1,7 +1,7 @@
 import "@awesome.me/webawesome/dist/components/badge/badge.js";
 import "@awesome.me/webawesome/dist/components/button/button.js";
 import "@awesome.me/webawesome/dist/components/icon/icon.js";
-import { htmlTemplate, type AppToastDetail, type DocPatchEventDetail } from "patchwork/client";
+import { emitDocPatch, htmlTemplate, type AppToastDetail } from "patchwork/client";
 
 const renderTemplate = htmlTemplate(`
   <style>
@@ -45,13 +45,7 @@ export class HelloGreeting extends HTMLElement {
     this.countBadgeEl = shadow.querySelector("wa-badge")!;
 
     this.buttonEl.addEventListener("click", () => {
-      this.dispatchEvent(new CustomEvent<DocPatchEventDetail>("doc-patch", {
-        bubbles: true,
-        composed: true,
-        detail: {
-          patch: [{ op: "replace", path: "/toastCount", value: this.toastCount + 1 }],
-        },
-      }));
+      emitDocPatch(this, [{ op: "replace", path: "/toastCount", value: this.toastCount + 1 }]);
     });
 
     this.addEventListener("doc-patched", (event) => {

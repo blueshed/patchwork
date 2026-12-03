@@ -31,6 +31,9 @@ const renderTemplate = htmlTemplate(`
     <wa-button class="btn-copy" size="small" appearance="outlined" variant="neutral" hidden>
       <wa-icon slot="start" name="copy"></wa-icon>Copy link
     </wa-button>
+    <wa-button class="btn-mcp" size="small" appearance="outlined" variant="neutral" hidden>
+      <wa-icon slot="start" name="terminal"></wa-icon>Copy MCP config
+    </wa-button>
     <wa-button class="btn-revoke" size="small" appearance="outlined" variant="danger" hidden>
       <wa-icon slot="start" name="trash-2"></wa-icon>Revoke
     </wa-button>
@@ -44,6 +47,7 @@ export class AgentRow extends HTMLElement {
   private labelEl: HTMLSpanElement;
   private actionsEl: HTMLDivElement;
   private copyBtn: HTMLElement;
+  private mcpBtn: HTMLElement;
   private revokeBtn: HTMLElement;
 
   constructor() {
@@ -54,12 +58,18 @@ export class AgentRow extends HTMLElement {
     this.labelEl = shadow.querySelector(".label")!;
     this.actionsEl = shadow.querySelector(".actions")!;
     this.copyBtn = shadow.querySelector(".btn-copy")!;
+    this.mcpBtn = shadow.querySelector(".btn-mcp")!;
     this.revokeBtn = shadow.querySelector(".btn-revoke")!;
 
     this.copyBtn.addEventListener("click", () => {
       const link = this.getAttribute("link");
       const label = this.getAttribute("label") ?? "Agent";
       if (link) this.emit({ kind: "copy-link", link, label: `agent "${label}"` });
+    });
+    this.mcpBtn.addEventListener("click", () => {
+      const link = this.getAttribute("link");
+      const label = this.getAttribute("label") ?? "Agent";
+      if (link) this.emit({ kind: "copy-mcp-config", link, label });
     });
     this.revokeBtn.addEventListener("click", () => {
       const agentId = this.getAttribute("id") ?? "";
@@ -86,6 +96,7 @@ export class AgentRow extends HTMLElement {
     const showCopy = Boolean(this.getAttribute("link"));
     const showRevoke = this.hasAttribute("can-revoke");
     this.copyBtn.hidden = !showCopy;
+    this.mcpBtn.hidden = !showCopy;
     this.revokeBtn.hidden = !showRevoke;
     this.actionsEl.hidden = !(showCopy || showRevoke);
   }

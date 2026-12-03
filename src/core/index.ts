@@ -26,7 +26,12 @@ export {
 export {
   authorizeRead,
   authorizeWrite,
+  DEFAULT_REVOKED_NOTE_TTL_MS,
+  MAX_REVOKED_NOTES,
   MEMBERS_DOC,
+  pruneRevokedNotes,
+  resolveSealKey,
+  tryUnsealToken,
   type Actor,
   type AgentLinkRecord,
   type MemberRecord,
@@ -34,6 +39,14 @@ export {
   type PresenceSnapshot,
   type WriteIntent,
 } from "./auth.ts";
+
+export {
+  createCollectionView,
+  validateCollectionViews,
+  type CollectionViewDefinition,
+  type CollectionViewRollup,
+  type CollectionViewSort,
+} from "./collection-views.ts";
 
 export {
   applyPatch,
@@ -48,6 +61,36 @@ export {
 } from "./json-patch.ts";
 
 export { handleMcpMessage, runStdioBridge, type McpContext } from "./mcp.ts";
+export {
+  normalizeMcpEndpoint,
+  parseMcpCliArgs,
+  runMcpCli,
+  runMcpDoctor,
+  type DoctorReport,
+  type ParsedMcpCliArgs,
+} from "./mcp-cli.ts";
+
+export {
+  assertProductionAuthConfig,
+  createShellLoader,
+  drainServer,
+  installGracefulShutdown,
+  type GracefulShutdownOptions,
+  type HtmlShellSource,
+  type ShellLoader,
+} from "./ops.ts";
+
+export {
+  isSameOrigin,
+  isSecureRequest,
+  resolveClientIp,
+  resolveEffectiveOrigin,
+  resolvePublicOrigin,
+  resolveTrustProxy,
+  type ProxyConfig,
+} from "./proxy.ts";
+
+export { createRateLimiter, DEFAULT_MAX_RATE_LIMIT_ENTRIES, type RateLimiter } from "./rate-limit.ts";
 
 export { collectGuardDocs, matchesWhere } from "./rules-checks.ts";
 export { collectRuleDocs } from "./rules-effects.ts";
@@ -61,10 +104,9 @@ export {
 
 export {
   describeSchemasForMcp,
-  hasStatefulRules,
   policiesFromSchemas,
   validateDocumentWithSchema,
-  validatePatchWithSchema,
+  validateSchemas,
   validatorFromSchema,
   type CollectionSchema,
   type DocumentSchema,

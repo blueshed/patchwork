@@ -24,16 +24,29 @@ export {
   observeDomDocuments,
   renderClosedPage,
   type AppToastDetail,
+  type DocErrorEventDetail,
   type DocPatchedEventDetail,
   type DocPatchEventDetail,
   type DocRevokedEventDetail,
   type DomSyncClient,
   type DomSyncOptions,
+  type SyncState,
   type SyncTarget,
 } from "./dom-sync.ts";
 
 export {
+  buildAgentMcpConfig,
+  emitDocPatch,
+  getItemKey,
+  readAffordances,
+  type ElementAffordances,
+} from "./helpers.ts";
+
+export {
+  addLucideIcons,
   AVAILABLE_ICONS,
+  CORE_ICONS,
+  getAvailableIcons,
   iconNodeToSvg,
   registerLucideIcons,
   resolveLucideIcon,

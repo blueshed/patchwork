@@ -7,6 +7,7 @@ import {
 } from "./access.ts";
 import { generateToken, hashesEqual, hashToken, sealToken } from "./crypto.ts";
 import { isRecord, type JsonPatchOperation } from "./json-patch.ts";
+import { pruneRevokedNotes } from "./ops.ts";
 
 export {
   isCapabilityActor, matchesAccessRule, resolveActorRoles, resolveCapabilityActor,
@@ -15,8 +16,9 @@ export {
 export {
   AUTH_COOKIE_MAX_AGE, AUTH_COOKIE_NAME, buildAuthCookie, buildClearAuthCookie,
   deriveSealKey, extractRequestToken, generateToken, hashesEqual, hashToken,
-  parseCookie, sealToken, unsealToken,
+  parseCookie, resolveSealKey, sealToken, tryUnsealToken, unsealToken,
 } from "./crypto.ts";
+export { DEFAULT_REVOKED_NOTE_TTL_MS, MAX_REVOKED_NOTES, pruneRevokedNotes } from "./ops.ts";
 export { collectPresence, projectMembersForActor, type PresenceSnapshot } from "./presence.ts";
 
 export const MEMBERS_DOC = "members";
@@ -44,6 +46,7 @@ export interface MembersDocument {
   members: MemberRecord[];
   agents: AgentLinkRecord[];
   revokedNotes: Record<string, string>;
+  revokedNotesAt?: Record<string, number>;
 }
 
 export interface Actor {
@@ -304,6 +307,7 @@ export function applyGroupAction(
   authorizeWrite(actor, current, action);
   const resolvedActor = actor!;
   const next = structuredClone(current);
+  pruneRevokedNotes(next);
 
   switch (action.kind) {
     case "invite": {
@@ -338,7 +342,10 @@ export function applyGroupAction(
       }
       next.members = next.members.filter((m) => m.id !== target.id);
       next.agents = next.agents.filter((a) => a.memberId !== target.id);
-      if (target.tokenHash) next.revokedNotes[target.tokenHash] = reason;
+      if (target.tokenHash) {
+        next.revokedNotes[target.tokenHash] = reason;
+        next.revokedNotesAt = { ...next.revokedNotesAt, [target.tokenHash]: Date.now() };
+      }
       return { next, id: target.id, revokeSockets: { memberId: target.id, reason } };
     }
     case "replace-link": {

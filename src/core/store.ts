@@ -1,7 +1,8 @@
-import { readdir, rename, unlink } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { AccessRule } from "./access.ts";
 import type { Actor } from "./auth.ts";
+import { sweepOrphanTmpFiles, writeBatchAtomic, writeFileAtomic } from "./fs-atomic.ts";
 import { applyPatch, diffJson, VALID_DOC_NAME, type JsonPatchOperation } from "./json-patch.ts";
 
 export interface DocumentInfo {
@@ -9,6 +10,7 @@ export interface DocumentInfo {
   kind: "document" | "view";
   readOnly: boolean;
   parameterized?: boolean;
+  queryParams?: string[];
   viewerScoped?: boolean;
   deps?: string[];
 }
@@ -16,12 +18,14 @@ export interface DocumentInfo {
 export interface ViewContext {
   actor?: Actor | null;
   roles?: ReadonlySet<string>;
+  authEnabled?: boolean;
 }
 
 export interface ViewDefinition {
   name: string;
   deps: string[];
   parameterized?: boolean;
+  queryParams?: string[];
   viewerScoped?: boolean;
   read?: AccessRule;
   capability?: boolean;
@@ -47,17 +51,6 @@ export function parseDocTarget(target: string): ParsedDocTarget {
   return { name, params: sorted, canonical: qs ? `${name}?${qs}` : name, hasQuery: qs.length > 0 };
 }
 
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-  try {
-    await Bun.write(tmpPath, content);
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
-  }
-}
-
 export class JsonDocumentStore {
   private readonly dataDir: string;
   private readonly cache = new Map<string, unknown>();
@@ -70,6 +63,7 @@ export class JsonDocumentStore {
 
   constructor(dataDir: string, views: ViewDefinition[] = [], validators: Record<string, DocumentValidator> = {}) {
     this.dataDir = dataDir;
+    sweepOrphanTmpFiles(dataDir);
     for (const view of views) this.defineView(view);
     for (const [name, validator] of Object.entries(validators)) this.defineValidator(name, validator);
   }
@@ -175,6 +169,7 @@ export class JsonDocumentStore {
             name, kind: "view", readOnly: true,
             ...(view.parameterized ? { parameterized: true } : {}),
             ...(view.viewerScoped ? { viewerScoped: true } : {}),
+            ...(view.queryParams?.length ? { queryParams: [...view.queryParams] } : {}),
             deps: [...view.deps],
           }
         : { name, kind: "document", readOnly: false };
@@ -298,7 +293,7 @@ export class JsonDocumentStore {
 
   /**
    * Deadlock-free atomic multi-document update. Acquires per-document locks in sorted
-   * order, validates all staged docs before writing any file, then persists and broadcasts.
+   * order, validates all staged docs, writes all `.tmp` files before renaming, then broadcasts.
    */
   async transaction<T>(docNames: string[], fn: (tx: TransactionContext) => Promise<T> | T): Promise<T> {
     const sorted = [...new Set(docNames)].sort();
@@ -342,15 +337,27 @@ export class JsonDocumentStore {
       }
       await this.warmDependentViews(changedNames);
 
-      const emitted: Array<{ name: string; patch: JsonPatchOperation[]; next: unknown; rev: number }> = [];
+      const pending: Array<{ name: string; filePath: string; content: string; nextVal: unknown; patch: JsonPatchOperation[] }> = [];
       for (const name of changedNames) {
         const nextVal = staged.get(name);
         const patch = diffJson(originals.get(name), nextVal);
         if (patch.length === 0) continue;
-        await writeFileAtomic(this.getFilePath(name), `${JSON.stringify(nextVal, null, 2)}\n`);
-        this.cache.set(name, structuredClone(nextVal));
-        emitted.push({ name, patch, next: nextVal, rev: this.bumpRevision(name) });
+        pending.push({
+          name,
+          filePath: this.getFilePath(name),
+          content: `${JSON.stringify(nextVal, null, 2)}\n`,
+          nextVal,
+          patch,
+        });
       }
+
+      const emitted: Array<{ name: string; patch: JsonPatchOperation[]; next: unknown; rev: number }> = [];
+      await writeBatchAtomic(pending, (i) => {
+        const p = pending[i]!;
+        this.cache.set(p.name, structuredClone(p.nextVal));
+        emitted.push({ name: p.name, patch: p.patch, next: p.nextVal, rev: this.bumpRevision(p.name) });
+      });
+
       for (const e of emitted) this.emit(e.name, e.patch, e.next, e.rev);
       if (emitted.length > 0) await this.recomputeDependents(emitted.map((e) => e.name));
       return result;
@@ -379,5 +386,10 @@ export class JsonDocumentStore {
 
     this.queues.set(name, next);
     return next;
+  }
+
+  /** Waits for all queued writes and in-flight transactions to settle. */
+  async flush(): Promise<void> {
+    await Promise.allSettled([...this.queues.values()]);
   }
 }

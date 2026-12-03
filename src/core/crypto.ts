@@ -23,16 +23,39 @@ export function hashesEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
-export function deriveSealKey(rootToken: string): Buffer {
+export function deriveSealKey(secret: string): Buffer {
   return Buffer.from(
     hkdfSync(
       "sha256",
-      Buffer.from(rootToken, "utf8"),
+      Buffer.from(secret, "utf8"),
       Buffer.from("hello-auth-v1"),
       Buffer.from("seal-link-token"),
       32,
     ),
   );
+}
+
+/**
+ * Resolves the 32-byte AES-GCM seal key used for encrypted links in `members.json`.
+ * Decouples `SEAL_KEY` from `ROOT_TOKEN` so rotating `ROOT_TOKEN` does not invalidate
+ * existing sealed invite/agent links. Falls back to `deriveSealKey(rootToken)` when unset.
+ */
+export function resolveSealKey(
+  options: { sealKey?: string | Buffer | null; rootToken?: string | null } = {},
+): Buffer | null {
+  const explicit = options.sealKey;
+  if (Buffer.isBuffer(explicit)) {
+    if (explicit.length === 0) return null;
+    return explicit.length === 32 ? explicit : deriveSealKey(explicit.toString("base64"));
+  }
+  if (typeof explicit === "string") {
+    return explicit.trim() ? deriveSealKey(explicit.trim()) : null;
+  }
+  if (explicit === undefined) {
+    const envSecret = process.env.SEAL_KEY?.trim();
+    if (envSecret) return deriveSealKey(envSecret);
+  }
+  return options.rootToken ? deriveSealKey(options.rootToken) : null;
 }
 
 export function sealToken(token: string, key: Buffer): string {
@@ -54,6 +77,14 @@ export function unsealToken(sealed: string, key: Buffer): string {
   const decipher = createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+}
+
+export function tryUnsealToken(sealed: string, key: Buffer): string | null {
+  try {
+    return unsealToken(sealed, key);
+  } catch {
+    return null;
+  }
 }
 
 export function parseCookie(cookieHeader: string | null, name: string): string | null {

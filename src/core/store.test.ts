@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ACTIVITY_DOC, createActivityLog } from "./activity.ts";
+import { writeBatchAtomic } from "./fs-atomic.ts";
 import type { JsonPatchOperation } from "./json-patch.ts";
 import { JsonDocumentStore, parseDocTarget } from "./store.ts";
 
@@ -167,5 +169,65 @@ describe("JsonDocumentStore", () => {
 
     expect(aliceView).toEqual({ rows: [{ owner: "alice", amount: 10 }], hasRole: true });
     expect(bobView).toEqual({ rows: [{ owner: "bob", amount: 25 }], hasRole: false });
+  });
+
+  test("sweeps orphan .tmp files on startup and keeps live files untouched if two-phase staging fails", async () => {
+    const dir = makeTempDir();
+    const livePath = join(dir, "notes.json");
+    const orphanDocTmp = join(dir, "notes.json.deadbeef.tmp");
+    const orphanActTmp = join(dir, "activity.jsonl.deadbeef.tmp");
+    writeFileSync(livePath, JSON.stringify({ title: "Original" }));
+    writeFileSync(orphanDocTmp, "partial");
+    writeFileSync(orphanActTmp, "partial");
+
+    const store = new JsonDocumentStore(dir);
+    expect(existsSync(orphanDocTmp)).toBe(false);
+    expect(existsSync(orphanActTmp)).toBe(false);
+    expect(await store.get("notes")).toEqual({ title: "Original" });
+
+    // Two-phase batch fails while staging the 2nd item (regular file used as parent dir -> ENOTDIR)
+    await expect(
+      writeBatchAtomic([
+        { filePath: livePath, content: JSON.stringify({ title: "Mutated" }) },
+        { filePath: join(livePath, "impossible.json"), content: "{}" },
+      ]),
+    ).rejects.toThrow();
+
+    expect(JSON.parse(readFileSync(livePath, "utf8"))).toEqual({ title: "Original" });
+  });
+
+  test("hydrates activity.jsonl on startup and compacts when exceeding maxLogLines", async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, "activity.jsonl");
+    const seedLines = [
+      JSON.stringify({ at: "2026-12-01T10:00:00Z", actor: "bdfl", actorKind: "member", doc: "notes", summary: "first" }),
+      "not-valid-json-truncated-line",
+      JSON.stringify({ at: "2026-12-01T10:01:00Z", actor: "alice", actorKind: "member", doc: "notes", summary: "second" }),
+    ];
+    writeFileSync(logPath, `${seedLines.join("\n")}\n`);
+
+    const log = createActivityLog(dir, { maxEntries: 4, maxLogLines: 6 });
+    const store = new JsonDocumentStore(dir, [log.view]);
+    const initial = await store.get<{ count: number; entries: Array<{ summary: string }> }>(ACTIVITY_DOC);
+    expect(initial.count).toBe(2);
+    expect(initial.entries.map((e) => e.summary)).toEqual(["first", "second"]);
+
+    // Record 6 more entries -> triggers rotation compaction on disk
+    for (let i = 1; i <= 6; i++) {
+      await log.record(store, null, "notes", `op-${i}`);
+    }
+
+    const after = await store.get<{ count: number; entries: Array<{ summary: string }> }>(ACTIVITY_DOC);
+    expect(after.count).toBe(4);
+    expect(after.entries.map((e) => e.summary)).toEqual(["op-3", "op-4", "op-5", "op-6"]);
+
+    const diskLines = readFileSync(logPath, "utf8").trim().split("\n");
+    expect(diskLines.length).toBeLessThanOrEqual(6);
+
+    // Fresh restart hydrates compacted entries cleanly
+    const restarted = createActivityLog(dir, { maxEntries: 4, maxLogLines: 6 });
+    const restartedStore = new JsonDocumentStore(dir, [restarted.view]);
+    const hydrated = await restartedStore.get<{ count: number; entries: Array<{ summary: string }> }>(ACTIVITY_DOC);
+    expect(hydrated.entries.map((e) => e.summary)).toEqual(["op-3", "op-4", "op-5", "op-6"]);
   });
 });

@@ -18,3 +18,62 @@ main {
   align-items: center;
   gap: var(--wa-space-xl);
 }
+
+.sync-pill {
+  position: fixed;
+  left: var(--wa-space-m);
+  bottom: var(--wa-space-m);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: var(--wa-font-size-xs);
+  background: var(--wa-color-surface-default);
+  border: 1px solid var(--wa-color-surface-border);
+  color: var(--wa-color-text-quiet);
+  box-shadow: var(--wa-shadow-s);
+  opacity: 0;
+  transition: opacity 180ms ease;
+  pointer-events: none;
+}
+
+.sync-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--wa-color-neutral-fill-loud);
+}
+
+html[data-sync-state] .sync-pill {
+  opacity: 1;
+}
+
+html[data-sync-state="connected"] .sync-dot {
+  background: #16a34a;
+}
+
+html[data-sync-state="connected"] .sync-label::after {
+  content: "Live";
+}
+
+html[data-sync-state="connecting"] .sync-dot,
+html[data-sync-state="reconnecting"] .sync-dot {
+  background: #d97706;
+}
+
+html[data-sync-state="connecting"] .sync-label::after {
+  content: "Connecting…";
+}
+
+html[data-sync-state="reconnecting"] .sync-label::after {
+  content: "Reconnecting…";
+}
+
+html[data-sync-state="offline"] .sync-dot {
+  background: #dc2626;
+}
+
+html[data-sync-state="offline"] .sync-label::after {
+  content: "Offline";
+}

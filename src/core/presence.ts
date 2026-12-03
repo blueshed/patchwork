@@ -4,7 +4,7 @@ import {
   type Actor,
   type MembersDocument,
 } from "./auth.ts";
-import { unsealToken } from "./crypto.ts";
+import { tryUnsealToken } from "./crypto.ts";
 
 export interface PresenceSnapshot {
   memberSessions: ReadonlyMap<string, number>;
@@ -22,6 +22,16 @@ export function collectPresence(actors: Iterable<Actor | null>): PresenceSnapsho
     } else {
       memberSessions.set(actor.memberId, (memberSessions.get(actor.memberId) ?? 0) + 1);
     }
+  }
+  return { memberSessions, agentSessions };
+}
+
+export function mergePresence(...snapshots: PresenceSnapshot[]): PresenceSnapshot {
+  const memberSessions = new Map<string, number>();
+  const agentSessions = new Map<string, number>();
+  for (const snap of snapshots) {
+    for (const [k, v] of snap.memberSessions) memberSessions.set(k, (memberSessions.get(k) ?? 0) + v);
+    for (const [k, v] of snap.agentSessions) agentSessions.set(k, (agentSessions.get(k) ?? 0) + v);
   }
   return { memberSessions, agentSessions };
 }
@@ -47,7 +57,10 @@ export function projectMembersForActor(
     let link = "";
     if (canSeeLink) {
       if (isBdfl) link = `/auth/${rootToken}`;
-      else if (m.tokenSealed) link = `/auth/${unsealToken(m.tokenSealed, sealKey)}`;
+      else if (m.tokenSealed) {
+        const unsealed = tryUnsealToken(m.tokenSealed, sealKey);
+        if (unsealed) link = `/auth/${unsealed}`;
+      }
     }
 
     const entry: Record<string, unknown> = {
@@ -87,6 +100,7 @@ export function projectMembersForActor(
         .filter((a) => actor.isBdfl || a.memberId === actor.memberId)
         .map((a) => {
           const sessions = presence?.agentSessions.get(a.id) ?? 0;
+          const unsealed = tryUnsealToken(a.tokenSealed, sealKey);
           return {
             id: a.id,
             memberId: a.memberId,
@@ -95,7 +109,7 @@ export function projectMembersForActor(
             label: a.label,
             isOnline: sessions > 0,
             sessions,
-            link: `/auth/${unsealToken(a.tokenSealed, sealKey)}`,
+            link: unsealed ? `/auth/${unsealed}` : "",
             canRevoke: canWrite(actor, doc, { kind: "revoke-agent", agentId: a.id }),
           };
         });
