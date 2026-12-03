@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./patchwork.jpeg" alt="blueshed/patchwork" width="240" />
+</p>
+
 # patchwork
 
 Build small, live multiplayer web apps with plain JSON files and native Web Components.
@@ -25,7 +29,7 @@ cd my-app
 bun run dev
 ```
 
-New apps depend on `patchwork` pinned to the current release tag (`github:blueshed/patchwork#v0.15.0`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and upgrades cleanly on your schedule.
+New apps depend on `patchwork` pinned to the current release tag (`github:blueshed/patchwork#v0.16.0`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and upgrades cleanly on your schedule.
 
 ### Run With Docker
 
