@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./patchwork.jpeg" alt="blueshed/patchwork" width="240" />
+  <img src="./patchwork.svg" alt="blueshed/patchwork" width="240" />
 </p>
 
 # patchwork

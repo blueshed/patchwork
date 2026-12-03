@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <style>
+    .wordmark-org { fill: #5D605F; }
+    .wordmark-name { fill: #323534; }
+    @media (prefers-color-scheme: dark) {
+      .wordmark-org { fill: #9AA9BE; }
+      .wordmark-name { fill: #E6EDF3; }
+    }
+  </style>
+  <defs>
+    <!-- Mathematically exact 3-circle union for the Blueshed tree canopy
+         Top: (256, 134) r=54 | Left: (222, 188) r=52 | Right: (290, 188) r=52 -->
+    <path id="canopy" d="
+      M 202.32 139.87
+      A 54 54 0 1 1 309.68 139.87
+      A 52 52 0 1 1 256 227.35
+      A 52 52 0 1 1 202.32 139.87
+      Z" />
+    <clipPath id="canopy-clip">
+      <use href="#canopy" />
+    </clipPath>
+  </defs>
+
+  <!-- Outer Blueshed ring -->
+  <circle cx="256" cy="184" r="142" stroke="#9AA9BE" stroke-width="9" />
+
+  <!-- Tree trunk (flush to inner edge of ring) -->
+  <rect x="245" y="220" width="22" height="101.5" fill="#5A5D5C" />
+
+  <!-- Patchwork canopy -->
+  <g clip-path="url(#canopy-clip)">
+    <!-- Rotated orthogonal quilt grid (-18deg) -->
+    <g transform="rotate(-18 256 175)">
+      <!-- Patch fills -->
+      <rect x="145" y="60"  width="110" height="72" fill="#9A9D9B" />
+      <rect x="255" y="60"  width="110" height="72" fill="#CBCFCB" />
+      <rect x="145" y="132" width="110" height="68" fill="#848785" />
+      <rect x="255" y="132" width="110" height="68" fill="#6F7271" />
+      <rect x="145" y="200" width="82"  height="75" fill="#C4C7C5" />
+      <rect x="227" y="200" width="138" height="75" fill="#4D504F" />
+
+      <!-- Crisp fabric seam lines -->
+      <g stroke="#DFE3E1" stroke-width="2">
+        <line x1="255" y1="60"  x2="255" y2="200" />
+        <line x1="227" y1="200" x2="227" y2="275" />
+        <line x1="145" y1="132" x2="365" y2="132" />
+        <line x1="145" y1="200" x2="365" y2="200" />
+      </g>
+
+      <!-- Uniform inset stitching inside every patch -->
+      <g stroke="#363938" stroke-width="1.4" stroke-dasharray="4 4" stroke-linecap="round">
+        <rect x="150" y="65"  width="100" height="62" />
+        <rect x="260" y="65"  width="100" height="62" />
+        <rect x="150" y="137" width="100" height="58" />
+        <rect x="260" y="137" width="100" height="58" />
+        <rect x="150" y="205" width="72"  height="65" />
+        <rect x="232" y="205" width="128" height="65" />
+      </g>
+    </g>
+
+    <!-- Uniform inset perimeter stitch following the canopy silhouette -->
+    <use href="#canopy"
+         transform="translate(256 175) scale(0.935) translate(-256 -175)"
+         stroke="#363938" stroke-width="1.4" stroke-dasharray="4 4" stroke-linecap="round" />
+
+    <!-- Active teal node -->
+    <circle cx="286" cy="188" r="21" fill="#14A8AB" stroke="#424544" stroke-width="3.5" />
+  </g>
+
+  <!-- Crisp outer canopy stroke -->
+  <use href="#canopy" stroke="#4D504F" stroke-width="3" />
+
+  <!-- Wordmark -->
+  <text x="256" y="400" text-anchor="middle" class="wordmark-org"
+        font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="58" font-weight="400" letter-spacing="-0.015em">blueshed/</text>
+  <text x="256" y="464" text-anchor="middle" class="wordmark-name"
+        font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="66" font-weight="700" letter-spacing="-0.025em">patchwork</text>
+</svg>
