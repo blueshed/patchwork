@@ -21,7 +21,9 @@ interface PendingReasonAction {
 const renderTemplate = htmlTemplate(`
   <style>
     :host { display: contents; }
+    :host([inline]) { display: inline-flex; align-items: center; }
     .trigger { position: fixed; top: var(--wa-space-m); right: var(--wa-space-m); z-index: 10; }
+    :host([inline]) .trigger { position: static; top: auto; right: auto; z-index: auto; }
     .trigger-inner { display: inline-flex; align-items: center; gap: var(--wa-space-2xs); }
     .presence-dot {
       display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 9999px; flex-shrink: 0;
@@ -57,7 +59,7 @@ const renderTemplate = htmlTemplate(`
     .empty { margin: 0; font-size: var(--wa-font-size-s); color: var(--wa-color-text-quiet); }
     [hidden] { display: none !important; }
   </style>
-  <wa-button class="trigger" size="small" appearance="outlined" pill hidden>
+  <wa-button class="trigger" part="trigger" size="small" appearance="outlined" pill hidden>
     <wa-icon slot="start" name="users"></wa-icon>
     <span class="trigger-inner">
       <span class="presence-dot"></span>

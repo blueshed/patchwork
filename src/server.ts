@@ -29,7 +29,11 @@ if (import.meta.main) {
   console.log(`Server running at ${server.url}`);
   console.log(`MCP endpoint at ${new URL("/mcp", server.url)}`);
   if (rootToken) {
-    console.log(`Auth enabled (sign in via ${server.url.origin}/auth/<ROOT_TOKEN>)`);
+    if (process.env.NODE_ENV === "production") {
+      console.log(`Auth enabled (sign in via ${server.url.origin}/auth/<ROOT_TOKEN>)`);
+    } else {
+      console.log(`Auth enabled — sign in at ${server.url.origin}/auth/${rootToken}`);
+    }
   } else {
     console.log("Auth disabled (set ROOT_TOKEN to enable link sign-in)");
   }

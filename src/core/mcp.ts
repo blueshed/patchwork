@@ -1,7 +1,22 @@
 import pkg from "../../package.json";
-import type { PatchDocumentOptions } from "./doc-access.ts";
-import { applyPatch, diffJson, isJsonPatch, type JsonPatchOperation } from "./json-patch.ts";
+import type { Actor } from "./auth.ts";
+import type {
+  BatchPatchEntry,
+  BatchPatchOptions,
+  BatchPatchResultItem,
+  PatchDocumentOptions,
+} from "./doc-access.ts";
+import { diffJson, isJsonPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
 import { runStdioBridge, type StdioBridgeOptions } from "./mcp-cli.ts";
+import {
+  applyFallbackBatchPatch,
+  applyFallbackPatch,
+  canAccessMcpExt,
+  CORE_MCP_TOOLS,
+  parseBatchEntries,
+  type McpExtContext,
+  type McpExtensionOptions,
+} from "./mcp-ext.ts";
 import { buildMcpGuide, describeSchemasForMcp, MCP_GUIDE_PROMPT, MCP_GUIDE_URI, MCP_INSTRUCTIONS } from "./schema-describe.ts";
 import type { DocumentSchemas } from "./schema.ts";
 import type { DocumentInfo, JsonDocumentStore } from "./store.ts";
@@ -11,6 +26,11 @@ export { runStdioBridge, type StdioBridgeOptions };
 export interface McpContext {
   store: JsonDocumentStore;
   schemas?: DocumentSchemas;
+  actor?: Actor | null;
+  roles?: ReadonlySet<string>;
+  hasAuth?: boolean;
+  origin?: string;
+  mcpExt?: McpExtensionOptions;
   listDocuments?: () => Promise<DocumentInfo[]>;
   readDocument?: (doc: string) => Promise<unknown>;
   createDocument?: (doc: string, data: unknown) => Promise<unknown>;
@@ -19,6 +39,10 @@ export interface McpContext {
     patch: JsonPatchOperation[],
     options?: PatchDocumentOptions,
   ) => Promise<unknown>;
+  patchDocuments?: (
+    entries: BatchPatchEntry[],
+    options?: BatchPatchOptions,
+  ) => Promise<BatchPatchResultItem[]>;
   subscribeResource?: (uri: string) => Promise<void>;
   unsubscribeResource?: (uri: string) => void;
 }
@@ -39,122 +63,36 @@ interface JsonRpcResponse {
 
 const PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = { name: "patchwork-mcp", version: pkg.version };
+const EMPTY_ROLES: ReadonlySet<string> = new Set();
 
-const READ_ONLY_HINTS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const ok = (id: string | number | null, result: unknown): JsonRpcResponse => ({ jsonrpc: "2.0", id, result });
+const err = (id: string | number | null, code: number, message: string): JsonRpcResponse => ({
+  jsonrpc: "2.0",
+  id,
+  error: { code, message },
+});
+const toolText = (value: unknown, isError = false) => ({
+  content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+  ...(isError ? { isError: true } : {}),
+});
 
-const TOOLS = [
-  {
-    name: "list_documents",
-    description: "List available JSON documents and read-only derived views with metadata and current revisions.",
-    annotations: READ_ONLY_HINTS,
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "get_document",
-    description: "Read the current JSON contents of a document or derived view.",
-    annotations: READ_ONLY_HINTS,
-    inputSchema: {
-      type: "object",
-      properties: {
-        doc: { type: "string", description: "Document or view name without .json extension (views may include ?query params)." },
-      },
-      required: ["doc"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "create_document",
-    description: "Create a brand-new JSON document in data/<doc>.json.",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      properties: {
-        doc: { type: "string", description: "Document name without .json extension." },
-        data: { description: "Initial JSON value for the new document." },
-      },
-      required: ["doc", "data"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "patch_document",
-    description:
-      "Apply an RFC 6902 JSON Patch array to a writable document, persist it to disk, recompute dependent derived views, and broadcast patches live to all connected browsers. Supports expectedRev for optimistic concurrency and dryRun to preview changes without saving.",
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      properties: {
-        doc: { type: "string", description: "Document name without .json extension." },
-        patch: {
-          type: "array",
-          description: "RFC 6902 JSON Patch operations array.",
-          items: {
-            type: "object",
-            properties: {
-              op: { type: "string", enum: ["add", "remove", "replace", "move", "copy", "test"] },
-              path: { type: "string" },
-              from: { type: "string" },
-              value: {},
-            },
-            required: ["op", "path"],
-          },
-        },
-        expectedRev: {
-          type: "integer",
-          minimum: 1,
-          description: "Optional optimistic concurrency guard: refuses patch if current document revision differs.",
-        },
-        dryRun: {
-          type: "boolean",
-          description: "When true, evaluates all access and schema rules and returns the projected preview + diff without persisting or broadcasting.",
-        },
-      },
-      required: ["doc", "patch"],
-      additionalProperties: false,
-    },
-  },
-];
+const listVisibleDocs = (ctx: McpContext): Promise<DocumentInfo[]> =>
+  ctx.listDocuments ? ctx.listDocuments() : ctx.store.listInfo();
 
-function ok(id: string | number | null, result: unknown): JsonRpcResponse {
-  return { jsonrpc: "2.0", id, result };
-}
+const buildExtContext = (ctx: McpContext, docs?: DocumentInfo[]): McpExtContext => ({
+  actor: ctx.actor ?? null,
+  roles: ctx.roles ?? EMPTY_ROLES,
+  store: ctx.store,
+  docs,
+  origin: ctx.origin,
+});
 
-function err(id: string | number | null, code: number, message: string): JsonRpcResponse {
-  return { jsonrpc: "2.0", id, error: { code, message } };
-}
-
-function toolText(value: unknown, isError = false) {
-  return {
-    content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
-    ...(isError ? { isError: true } : {}),
-  };
-}
-
-async function listVisibleDocs(ctx: McpContext): Promise<DocumentInfo[]> {
-  return ctx.listDocuments ? ctx.listDocuments() : ctx.store.listInfo();
-}
-
-async function applyFallbackPatch(
-  ctx: McpContext,
-  doc: string,
-  patch: JsonPatchOperation[],
-  opts: PatchDocumentOptions,
-): Promise<unknown> {
-  if (opts.expectedRev !== undefined || opts.dryRun) {
-    return ctx.store.transaction([doc], async (tx) => {
-      const current = await tx.get(doc);
-      if (opts.expectedRev !== undefined) {
-        const currentRev = ctx.store.getRevision(doc);
-        if (currentRev !== opts.expectedRev) {
-          throw new Error(`Revision conflict on "${doc}": expected rev ${opts.expectedRev}, current rev is ${currentRev}`);
-        }
-      }
-      const next = applyPatch(current, patch);
-      if (!opts.dryRun) tx.set(doc, next);
-      return next;
-    });
-  }
-  return ctx.store.patch(doc, patch);
+async function renderFullGuide(ctx: McpContext, docs: DocumentInfo[]): Promise<string> {
+  const base = buildMcpGuide(docs, ctx.schemas);
+  const extra = ctx.mcpExt?.guide;
+  if (!extra) return base;
+  const text = typeof extra === "function" ? await extra(buildExtContext(ctx, docs)) : extra;
+  return text.trim() ? `${base}\n\n${text.trim()}` : base;
 }
 
 async function callTool(name: string, args: Record<string, unknown>, ctx: McpContext) {
@@ -185,9 +123,7 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: McpCon
     case "patch_document": {
       const doc = typeof args.doc === "string" ? args.doc : "";
       if (!doc) return toolText('Expected "doc" argument', true);
-      if (!isJsonPatch(args.patch)) {
-        return toolText("Expected patch to be an RFC 6902 JSON Patch array", true);
-      }
+      if (!isJsonPatch(args.patch)) return toolText("Expected patch to be an RFC 6902 JSON Patch array", true);
       let expectedRev: number | undefined;
       if (args.expectedRev !== undefined) {
         if (typeof args.expectedRev !== "number" || !Number.isInteger(args.expectedRev) || args.expectedRev < 1) {
@@ -199,12 +135,10 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: McpCon
       const before = dryRun
         ? await (ctx.readDocument ? ctx.readDocument(doc) : ctx.store.get(doc)).catch(() => undefined)
         : undefined;
-
       const updated = ctx.patchDocument
         ? await ctx.patchDocument(doc, args.patch, { expectedRev, dryRun })
-        : await applyFallbackPatch(ctx, doc, args.patch, { expectedRev, dryRun });
+        : await applyFallbackPatch(ctx.store, doc, args.patch, { expectedRev, dryRun });
       const rev = ctx.store.getRevision(doc);
-
       if (dryRun) {
         const diff = before !== undefined ? diffJson(before, updated) : args.patch;
         return toolText({ doc, dryRun: true, rev, wouldChange: diff.length > 0, diff, document: updated });
@@ -212,8 +146,24 @@ async function callTool(name: string, args: Record<string, unknown>, ctx: McpCon
       return toolText({ doc, rev, patch: args.patch, document: updated });
     }
 
-    default:
-      return toolText(`Unknown tool "${name}"`, true);
+    case "patch_documents": {
+      const parsed = parseBatchEntries(args.patches);
+      if (!parsed.ok) return toolText(parsed.error, true);
+      const dryRun = args.dryRun === true;
+      const results = ctx.patchDocuments
+        ? await ctx.patchDocuments(parsed.entries, { dryRun })
+        : await applyFallbackBatchPatch(ctx.store, parsed.entries, { dryRun });
+      return toolText({ ...(dryRun ? { dryRun: true } : {}), results });
+    }
+
+    default: {
+      const custom = ctx.mcpExt?.tools?.find((t) => t.name === name);
+      if (!custom) return toolText(`Unknown tool "${name}"`, true);
+      if (!canAccessMcpExt(custom.access, ctx.actor, ctx.roles ?? EMPTY_ROLES, Boolean(ctx.hasAuth))) {
+        return toolText(`Access denied for tool "${name}"`, true);
+      }
+      return toolText(await custom.handler(args, buildExtContext(ctx)));
+    }
   }
 }
 
@@ -232,20 +182,24 @@ export async function handleMcpMessage(
   if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
     return err(id, -32600, "Invalid JSON-RPC 2.0 envelope");
   }
-
   if (req.method === "notifications/initialized" || req.method.startsWith("notifications/")) {
     return null;
   }
 
+  const roles = ctx.roles ?? EMPTY_ROLES;
+  const hasAuth = Boolean(ctx.hasAuth);
+
   try {
     switch (req.method) {
-      case "initialize":
+      case "initialize": {
+        const extra = ctx.mcpExt?.instructions?.trim();
         return ok(id, {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: {}, resources: { subscribe: true }, prompts: {} },
           serverInfo: SERVER_INFO,
-          instructions: MCP_INSTRUCTIONS,
+          instructions: extra ? `${MCP_INSTRUCTIONS}\n\n${extra}` : MCP_INSTRUCTIONS,
         });
+      }
 
       case "ping":
         return ok(id, {});
@@ -255,12 +209,20 @@ export async function handleMcpMessage(
           ? new Set((await ctx.listDocuments()).map((d) => d.name))
           : undefined;
         const schemaNote = ctx.schemas ? describeSchemasForMcp(ctx.schemas, allowedDocs) : "";
-        const tools = schemaNote
-          ? TOOLS.map((t) =>
+        const baseTools = schemaNote
+          ? CORE_MCP_TOOLS.map((t) =>
               t.name === "patch_document" ? { ...t, description: `${t.description}\n\n${schemaNote}` } : t,
             )
-          : TOOLS;
-        return ok(id, { tools });
+          : CORE_MCP_TOOLS;
+        const customTools = (ctx.mcpExt?.tools ?? [])
+          .filter((t) => canAccessMcpExt(t.access, ctx.actor, roles, hasAuth))
+          .map(({ name, description, inputSchema, annotations }) => ({
+            name,
+            description,
+            inputSchema,
+            ...(annotations ? { annotations } : {}),
+          }));
+        return ok(id, { tools: [...baseTools, ...customTools] });
       }
 
       case "tools/call": {
@@ -289,13 +251,13 @@ export async function handleMcpMessage(
               description: "Live usage guide, workflow rules, and accessible schemas for this Patchwork app.",
             },
             ...docs.map((info) => ({
-            uri: `doc://${info.name}`,
-            name: info.kind === "view" ? `${info.name} (view)` : `${info.name}.json`,
-            mimeType: "application/json",
-            description:
-              info.kind === "view"
-                ? `Read-only derived view from: ${info.deps?.join(", ") ?? ""}`
-                : `Live JSON document data/${info.name}.json`,
+              uri: `doc://${info.name}`,
+              name: info.kind === "view" ? `${info.name} (view)` : `${info.name}.json`,
+              mimeType: "application/json",
+              description:
+                info.kind === "view"
+                  ? `Read-only derived view from: ${info.deps?.join(", ") ?? ""}`
+                  : `Live JSON document data/${info.name}.json`,
             })),
           ],
         });
@@ -330,7 +292,7 @@ export async function handleMcpMessage(
         if (uri === MCP_GUIDE_URI) {
           const docs = await listVisibleDocs(ctx);
           return ok(id, {
-            contents: [{ uri, mimeType: "text/markdown", text: buildMcpGuide(docs, ctx.schemas) }],
+            contents: [{ uri, mimeType: "text/markdown", text: await renderFullGuide(ctx, docs) }],
           });
         }
         if (!uri.startsWith("doc://")) return err(id, -32602, `Unsupported resource URI "${uri}"`);
@@ -358,23 +320,57 @@ export async function handleMcpMessage(
         return ok(id, {});
       }
 
-      case "prompts/list":
+      case "prompts/list": {
+        const customPrompts = (ctx.mcpExt?.prompts ?? [])
+          .filter((p) => canAccessMcpExt(p.access, ctx.actor, roles, hasAuth))
+          .map(({ name, description, arguments: promptArgs }) => ({
+            name,
+            description,
+            ...(promptArgs?.length ? { arguments: promptArgs } : {}),
+          }));
         return ok(id, {
           prompts: [
             {
               name: MCP_GUIDE_PROMPT,
               description: "Get live instructions, accessible documents, and schema rules for working with this Patchwork app.",
             },
+            ...customPrompts,
           ],
         });
+      }
 
       case "prompts/get": {
         const name = typeof req.params?.name === "string" ? req.params.name : "";
-        if (name !== MCP_GUIDE_PROMPT) return err(id, -32602, `Unknown prompt "${name}"`);
+        if (name === MCP_GUIDE_PROMPT) {
+          const docs = await listVisibleDocs(ctx);
+          return ok(id, {
+            description: "Live Patchwork agent guide",
+            messages: [{ role: "user", content: { type: "text", text: await renderFullGuide(ctx, docs) } }],
+          });
+        }
+        const custom = ctx.mcpExt?.prompts?.find((p) => p.name === name);
+        if (!custom) return err(id, -32602, `Unknown prompt "${name}"`);
+        if (!canAccessMcpExt(custom.access, ctx.actor, roles, hasAuth)) {
+          return err(id, -32003, `Access denied for prompt "${name}"`);
+        }
+        const rawArgs = isRecord(req.params?.arguments) ? req.params.arguments : {};
+        const promptArgs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawArgs)) {
+          if (typeof v === "string") promptArgs[k] = v;
+        }
+        for (const def of custom.arguments ?? []) {
+          if (def.required && !promptArgs[def.name]) {
+            return err(id, -32602, `Missing required prompt argument "${def.name}"`);
+          }
+        }
         const docs = await listVisibleDocs(ctx);
+        const text =
+          typeof custom.content === "function"
+            ? await custom.content(buildExtContext(ctx, docs), promptArgs)
+            : custom.content;
         return ok(id, {
-          description: "Live Patchwork agent guide",
-          messages: [{ role: "user", content: { type: "text", text: buildMcpGuide(docs, ctx.schemas) } }],
+          description: custom.description,
+          messages: [{ role: "user", content: { type: "text", text } }],
         });
       }
 

@@ -1,4 +1,7 @@
 import type { HTMLBundle } from "bun";
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { isMembersDoc } from "./auth.ts";
 
 export const DEFAULT_REVOKED_NOTE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_REVOKED_NOTES = 500;
@@ -14,6 +17,21 @@ export type HtmlShellSource =
   | ((req: Request) => Response | Promise<Response>);
 
 const TRUTHY_ENV = new Set(["1", "true", "yes", "on"]);
+
+export function resolveRootToken(options: { rootToken?: string | null } = {}): string | null {
+  const raw = options.rootToken !== undefined ? options.rootToken : (process.env.ROOT_TOKEN ?? null);
+  return raw && raw.trim() ? raw.trim() : null;
+}
+
+export function seedMissingDocuments(seedDir: string, targetDir: string): void {
+  if (!existsSync(seedDir)) return;
+  mkdirSync(targetDir, { recursive: true });
+  for (const entry of readdirSync(seedDir)) {
+    if (!entry.endsWith(".json") || isMembersDoc(entry.slice(0, -5))) continue;
+    const dest = join(targetDir, entry);
+    if (!existsSync(dest)) copyFileSync(join(seedDir, entry), dest);
+  }
+}
 
 export function assertProductionAuthConfig(options: {
   rootToken: string | null;
@@ -126,7 +144,7 @@ export function createShellLoader(html: HtmlShellSource, development: boolean): 
     bundlePath,
     async load(_req, srv) {
       if (development) {
-        return fetch(new URL("/_shell", srv.url));
+        return fetch(new URL(bundlePath, srv.url));
       }
       if (!cached) {
         inflight ??= fetchBundleShell(srv).finally(() => {

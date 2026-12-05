@@ -62,7 +62,6 @@ describe("DOM Patch engine", () => {
     for (const bad of [
       "onclick",
       "onload",
-      "online",
       "oncontentvisibilityautostatechange",
       "oncommand",
       "onfullscreenchange",
@@ -80,7 +79,7 @@ describe("DOM Patch engine", () => {
       expect(isSafeAttrName(bad)).toBe(false);
     }
 
-    for (const good of ["is-online", "active-count", "title", "done", "data-doc", "aria-label"]) {
+    for (const good of ["online", "on-hold", "one-off", "is-online", "active-count", "title", "done", "data-doc", "aria-label"]) {
       expect(isSafeAttrName(good)).toBe(true);
     }
   });

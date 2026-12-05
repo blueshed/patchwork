@@ -24,6 +24,14 @@ export {
 } from "./affordances.ts";
 
 export {
+  DEFAULT_ATTACHMENT_MAX_BYTES,
+  DEFAULT_ATTACHMENT_MIME_TYPES,
+  DEFAULT_UPLOAD_TOKEN_TTL_MS,
+  type AttachmentMetadata,
+  type AttachmentsOptions,
+} from "./attachments.ts";
+
+export {
   authorizeRead,
   authorizeWrite,
   DEFAULT_REVOKED_NOTE_TTL_MS,
@@ -48,6 +56,13 @@ export {
   type CollectionViewSort,
 } from "./collection-views.ts";
 
+export type {
+  BatchPatchEntry,
+  BatchPatchOptions,
+  BatchPatchResultItem,
+  PatchDocumentOptions,
+} from "./doc-access.ts";
+
 export {
   applyPatch,
   decodePointerSegment,
@@ -69,6 +84,14 @@ export {
   type DoctorReport,
   type ParsedMcpCliArgs,
 } from "./mcp-cli.ts";
+export {
+  loadMarkdownSkill,
+  type McpExtContext,
+  type McpExtensionOptions,
+  type McpPromptArgument,
+  type McpPromptDefinition,
+  type McpToolDefinition,
+} from "./mcp-ext.ts";
 
 export {
   assertProductionAuthConfig,
@@ -81,6 +104,7 @@ export {
 } from "./ops.ts";
 
 export {
+  DEFAULT_HTML_CSP,
   isSameOrigin,
   isSecureRequest,
   resolveClientIp,
@@ -131,6 +155,8 @@ export {
   createAppServer,
   resolveRootToken,
   type AppServerOptions,
+  type CustomRouteContext,
+  type CustomRouteHandler,
 } from "./server.ts";
 
 export { escapeHtml, renderDocumentsHtml, renderNotePage } from "./ssr.ts";

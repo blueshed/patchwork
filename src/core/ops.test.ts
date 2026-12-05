@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { applyGroupAction, createInitialMembersDoc, resolveSealKey, tryUnsealToken } from "./auth.ts";
 import {
   assertProductionAuthConfig,
@@ -444,5 +444,76 @@ describe("Track 4 (#66): SEAL_KEY decoupling, live capability revocation, note T
     await drainServer(server);
     await closed;
     expect(closeCode).toBe(1001);
+  });
+
+  test("createShellLoader fetches randomized bundlePath in both dev and prod modes", async () => {
+    const fakeBundle = { index: "fake.html" } as unknown as import("bun").HTMLBundle;
+    const loader = createShellLoader(fakeBundle, true);
+    expect(loader.needsBundleRoute).toBe(true);
+    expect(loader.bundlePath).toMatch(/^\/_shell-[a-f0-9-]+$/);
+
+    const seenPaths: string[] = [];
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        seenPaths.push(new URL(req.url).pathname);
+        if (new URL(req.url).pathname === loader.bundlePath) {
+          return new Response("<html>dev-shell</html>", { headers: { "content-type": "text/html" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    try {
+      const res = await loader.load(new Request(srv.url), srv);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("<html>dev-shell</html>");
+      expect(seenPaths).toEqual([loader.bundlePath]);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("bun-create scaffold creates an app with no src/core folder and pinned version tag", () => {
+    const repoRoot = resolve(import.meta.dir, "../..");
+    const scaffold = mkdtempSync(join(tmpdir(), "patchwork-scaffold-"));
+    tempDirs.push(scaffold);
+
+    for (const name of ["src", "data", "skills", "package.json", "tsconfig.json", ".env.example", "todo.jsonl", "changelog.md", "jsr.json"]) {
+      cpSync(join(repoRoot, name), join(scaffold, name), { recursive: true });
+    }
+    writeFileSync(join(scaffold, ".env.local"), "ROOT_TOKEN=secret\n");
+
+    const pkgBefore = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
+      version: string;
+      "bun-create": { preinstall: string; postinstall: string };
+    };
+    const pre = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].preinstall], { cwd: scaffold });
+    expect(pre.exitCode).toBe(0);
+    expect(existsSync(join(scaffold, "src/core"))).toBe(false);
+    expect(existsSync(join(scaffold, ".env.local"))).toBe(false);
+    expect(existsSync(join(scaffold, ".env.example"))).toBe(true);
+    expect(existsSync(join(scaffold, "todo.jsonl"))).toBe(false);
+    expect(existsSync(join(scaffold, "changelog.md"))).toBe(false);
+    expect(existsSync(join(scaffold, "jsr.json"))).toBe(false);
+    expect(existsSync(join(scaffold, "src/app/views.ts"))).toBe(true);
+    expect(existsSync(join(scaffold, "skills/patchwork/SKILL.md"))).toBe(true);
+
+    const post = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].postinstall], { cwd: scaffold });
+    expect(post.exitCode).toBe(0);
+
+    const pkgAfter = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
+      private?: boolean;
+      exports?: unknown;
+      bin?: unknown;
+      "bun-create"?: unknown;
+      scripts: { mcp: string };
+      dependencies: Record<string, string>;
+    };
+    expect(pkgAfter.private).toBe(true);
+    expect(pkgAfter.exports).toBeUndefined();
+    expect(pkgAfter.bin).toBeUndefined();
+    expect(pkgAfter["bun-create"]).toBeUndefined();
+    expect(pkgAfter.scripts.mcp).toBe("patchwork-mcp");
+    expect(pkgAfter.dependencies.patchwork).toBe(`github:blueshed/patchwork#v${pkgBefore.version}`);
   });
 });

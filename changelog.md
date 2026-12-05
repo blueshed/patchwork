@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.17.0] - 2026-12-05
+
+### Fixed
+- **Dev-mode `GET /` 404 (`src/core/ops.ts`):** Fixed `createShellLoader` in `development: true` mode fetching the randomized `bundlePath` instead of hardcoded `/_shell`, with regression tests covering real `HTMLBundle` dev mode.
+- **Web Awesome `<wa-icon>` CSP (`src/core/proxy.ts`, `src/core/server.ts`):** Added `data:` to `connect-src` in `DEFAULT_HTML_CSP` (so Lucide and Web Awesome `system` icons load without workarounds), exported `DEFAULT_HTML_CSP`, and added an optional `csp` override on `createAppServer`.
+- **`<members-card>` inline header layout (`src/core/client/members-card.ts`):** Added `:host([inline])` positioning and `part="trigger"` so apps can place the trigger cleanly inside a page header.
+- **Safe `on*` Light DOM attribute filter (`src/core/client/dom-attrs.ts`, `src/core/schema.ts`):** Narrowed `isSafeAttrName` so safe hyphenated fields (`on-hold`, `one-off`) and safe single-word fields (`online`, `once`, `ongoing`, etc.) are preserved while blocking all unhyphenated `on*` event handlers; `validateSchemas()` now fails fast at boot if any declared field maps to an unsafe HTML attribute.
+- **Starter template & docs cleanup (`src/server.ts`, `src/app/app.test.ts`, `src/core/ops.test.ts`, `skills/patchwork/SKILL.md`, `readme.md`):** Printed the clickable `/auth/<token>` URL in dev mode (kept redacted in production), moved the repo-internal `bun-create` test out of `src/app/app.test.ts`, and fixed `app.asAgent(label, alice.client)` / `bot.client.patch(...)` examples.
+
+### Added
+- **App-extensible MCP skills, prompts & tools (`src/core/mcp-ext.ts`, `src/core/mcp.ts`, `src/core/mcp-sessions.ts`, `src/core/server.ts`):** Added `createAppServer({ mcp: { instructions?, guide?, prompts?, tools? } })` and `loadMarkdownSkill(path)` so apps publish domain skills via `initialize`, `patchwork://guide`, `prompts/list`, and custom tools with per-caller `AccessRule` filtering.
+- **First-class Attachments & `onRequest` hook (`src/core/attachments.ts`, `src/core/server.ts`):** Added opt-in `createAppServer({ attachments: true | AttachmentsOptions })` providing the `request_upload_url` MCP tool → single-use HMAC-sealed `PUT /uploads/:token` (MIME allowlist excluding SVG/HTML, byte-size cap, expiry & replay rejection), browser `POST /uploads`, and authenticated `GET /files/:id` with `X-Content-Type-Options: nosniff`, plus `onRequest` custom route fallback sharing Patchwork auth and `sealKey`.
+- **Rule engine upgrades (`src/core/access.ts`, `src/core/schema-types.ts`, `src/core/rules-checks.ts`, `src/core/rules-eval.ts`, `src/core/affordances.ts`, `src/core/schema.ts`, `src/core/schema-describe.ts`):** Added `"human"` access rule, `{ all: AccessRule[] }`, `humanOnly?: boolean` on `{ role }`/`{ party }`, `{ present: boolean }` field predicate, `MoveRule` `where` / `whereMessage` / `preventWhen` (with optional `keyField`) / `stampActor`, `CollectionSchema.removableWhen`, and `NestedCollectionSchema.editableWhen`, all reflected in live `allowedMoves`, `canRemove`, and `editableFields` affordances.
+- **Atomic multi-doc batch patches (`src/core/doc-batch.ts`, `src/core/doc-access.ts`, `src/core/mcp.ts`, `src/core/ws-hub.ts`, `src/core/test-harness.ts`):** Added atomic cross-document `patch_documents` MCP tool, `batch-patch` WebSocket message, and `patchBatch` / `sendBatchPatch` test harness helpers (with full rollback on any rule failure).
+- **Dark-mode semantic tokens (`src/app/styles.css`):** Added `color-scheme: light dark` and `--pw-*` `light-dark(...)` surface, text, border, and status tokens to the starter stylesheet.
+
 ## [0.16.0] - 2026-12-03
 
 ### Security

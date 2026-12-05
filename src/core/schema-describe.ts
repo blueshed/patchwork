@@ -13,14 +13,18 @@ import type {
 function formatRule(rule: AccessRule): string {
   if (typeof rule === "string") return rule;
   if (Array.isArray(rule)) return rule.join("|");
-  if ("role" in rule) return `role:${rule.role}`;
-  if ("party" in rule) return `party:${rule.party}`;
+  if ("role" in rule) return `role:${rule.role}${rule.humanOnly ? "(human)" : ""}`;
+  if ("party" in rule) return `party:${rule.party}${rule.humanOnly ? "(human)" : ""}`;
   if ("any" in rule) return rule.any.map(formatRule).join("|");
+  if ("all" in rule) return rule.all.map(formatRule).join("&");
   return "restricted";
 }
 
 function formatPredicate(pred: FieldPredicate): string {
   if (Array.isArray(pred)) return pred.join("|");
+  if (typeof pred === "object" && pred !== null && "present" in pred) {
+    return pred.present ? "!=empty" : "=empty";
+  }
   if (typeof pred === "object" && pred !== null && "not" in pred) {
     const inner = Array.isArray(pred.not) ? pred.not.join("|") : String(pred.not);
     return `!=${inner}`;
@@ -68,7 +72,9 @@ function formatFieldTags(f: FieldSchema): string {
   if (f.moves?.length) {
     const moves = f.moves.map((m) => {
       const from = Array.isArray(m.from) ? m.from.join("|") : m.from;
-      return `${from}->${m.to}(${formatRule(m.by)})`;
+      const w = m.where ? ` where ${formatWhere(m.where)}` : "";
+      const sa = m.stampActor ? ` stampActor:${m.stampActor}` : "";
+      return `${from}->${m.to}(${formatRule(m.by)}${w}${sa})`;
     });
     tags.push(`moves:${moves.join(",")}`);
   }
@@ -117,13 +123,17 @@ function describeCollection(name: string, c: CollectionSchema): string {
         return tags ? `${base}${tags}` : base;
       })
       .join(", ");
-    const imm = n.immutable ? "[immutable]" : "";
-    itemFields.push(`${nk}:[{ ${nf} }]${imm}`);
+    const nTags: string[] = [];
+    if (n.immutable) nTags.push("immutable");
+    if (n.editableWhen) nTags.push(`editableWhen:${formatEditableWhen(n.editableWhen)}`);
+    const tagStr = nTags.length ? `[${nTags.join("; ")}]` : "";
+    itemFields.push(`${nk}:[{ ${nf} }]${tagStr}`);
   }
 
   const seg = c.kind === "keyed" ? "<id>" : "<index>";
   const notes: string[] = [];
   if (serverFilled.length > 0) notes.push(`server-filled: ${serverFilled.join(", ")}`);
+  if (c.removableWhen) notes.push(`removableWhen: ${formatEditableWhen(c.removableWhen)}`);
   if (c.preventRemoveWhen?.length) {
     notes.push(`preventRemoveWhen: ${c.preventRemoveWhen.map((g) => `${g.doc}/${g.collection}`).join(", ")}`);
   }

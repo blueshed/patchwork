@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { createAppServer } from "patchwork";
-import { htmlTemplate, observeDomDocuments, registerLucideIcons } from "patchwork/client";
 import indexHtml from "./index.html";
 import { APP_COLLECTION_VIEWS, APP_SCHEMAS, APP_VIEWS } from "./views.ts";
 
@@ -298,53 +297,28 @@ describe("Patchwork end-to-end stories", () => {
     expect(actJson.entries.some((e) => e.doc === "welcome" && e.summary.includes("patched welcome"))).toBe(true);
   });
 
-  test("Story: patchwork package exports and bun-create scaffold an app with no src/core folder", () => {
-    expect(typeof createAppServer).toBe("function");
-    expect(typeof htmlTemplate).toBe("function");
-    expect(typeof observeDomDocuments).toBe("function");
-    expect(typeof registerLucideIcons).toBe("function");
+  test("Story: development mode serves GET / via randomized HTMLBundle shell with data: CSP for icons", async () => {
+    const dir = makeFixtureDir();
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const server = createAppServer({
+      html: indexHtml,
+      views: APP_VIEWS,
+      collectionViews: APP_COLLECTION_VIEWS,
+      schemas: APP_SCHEMAS,
+      port: 0,
+      development: true,
+      dataDir: dir,
+      rootToken: null,
+    });
+    cleanups.push(() => server.stop(true));
 
-    const repoRoot = resolve(import.meta.dir, "../..");
-    const scaffold = mkdtempSync(join(tmpdir(), "patchwork-scaffold-"));
-    cleanups.push(() => rmSync(scaffold, { recursive: true, force: true }));
+    const res = await fetch(server.url);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Team Checklist");
+    expect(res.headers.get("content-security-policy")).toContain("connect-src 'self' data:");
 
-    for (const name of ["src", "data", "skills", "package.json", "tsconfig.json", ".env.example", "todo.jsonl", "changelog.md", "jsr.json"]) {
-      cpSync(join(repoRoot, name), join(scaffold, name), { recursive: true });
-    }
-    writeFileSync(join(scaffold, ".env.local"), "ROOT_TOKEN=secret\n");
-
-    const pkgBefore = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
-      version: string;
-      "bun-create": { preinstall: string; postinstall: string };
-    };
-    const pre = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].preinstall], { cwd: scaffold });
-    expect(pre.exitCode).toBe(0);
-    expect(existsSync(join(scaffold, "src/core"))).toBe(false);
-    expect(existsSync(join(scaffold, ".env.local"))).toBe(false);
-    expect(existsSync(join(scaffold, ".env.example"))).toBe(true);
-    expect(existsSync(join(scaffold, "todo.jsonl"))).toBe(false);
-    expect(existsSync(join(scaffold, "changelog.md"))).toBe(false);
-    expect(existsSync(join(scaffold, "jsr.json"))).toBe(false);
-    expect(existsSync(join(scaffold, "src/app/views.ts"))).toBe(true);
-    expect(existsSync(join(scaffold, "skills/patchwork/SKILL.md"))).toBe(true);
-    expect(existsSync(join(scaffold, "skills/system"))).toBe(false);
-
-    const post = Bun.spawnSync(["sh", "-c", pkgBefore["bun-create"].postinstall], { cwd: scaffold });
-    expect(post.exitCode).toBe(0);
-
-    const pkgAfter = JSON.parse(readFileSync(join(scaffold, "package.json"), "utf8")) as {
-      private?: boolean;
-      exports?: unknown;
-      bin?: unknown;
-      "bun-create"?: unknown;
-      scripts: { mcp: string };
-      dependencies: Record<string, string>;
-    };
-    expect(pkgAfter.private).toBe(true);
-    expect(pkgAfter.exports).toBeUndefined();
-    expect(pkgAfter.bin).toBeUndefined();
-    expect(pkgAfter["bun-create"]).toBeUndefined();
-    expect(pkgAfter.scripts.mcp).toBe("patchwork-mcp");
-    expect(pkgAfter.dependencies.patchwork).toBe(`github:blueshed/patchwork#v${pkgBefore.version}`);
+    const directShell = await fetch(new URL("/_shell", server.url));
+    expect(directShell.status).toBe(404);
   });
 });

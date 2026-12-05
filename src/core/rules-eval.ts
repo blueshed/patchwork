@@ -5,8 +5,11 @@ import { applyPatch, isForbiddenKey, isRecord, parsePointer, type JsonPatchOpera
 import {
   assertCanReadItem,
   assertWholeItemAddRules,
+  checkPreventGuards,
   checkRemoveGuards,
   isFieldLockedByNumericEffect,
+  isServerStampedField,
+  matchesWhere,
   validateFieldRules,
   validateItemFieldRules,
   type FieldCheckContext,
@@ -60,11 +63,11 @@ function getItemByKey(col: CollectionSchema, colVal: unknown, itemKey: string): 
 }
 
 function colHasProtectedFields(col: CollectionSchema): boolean {
-  if (col.capabilityField) return true;
+  if (col.capabilityField || col.removableWhen) return true;
   for (const field of Object.values(col.fields)) {
     if (field.fill || field.immutable || field.moves?.length || field.editableWhen || field.write) return true;
   }
-  return Object.values(col.nested ?? {}).some((n) => Boolean(n.immutable));
+  return Object.values(col.nested ?? {}).some((n) => Boolean(n.immutable || n.editableWhen));
 }
 
 function assertWrite(
@@ -88,8 +91,8 @@ function immutableMsg(imm: boolean | string, fallback: string): string {
 
 /**
  * Evaluates a JSON Patch against cloned document snapshots BEFORE writing anything.
- * Enforces access rules, server fills, state moves + stamps, immutability, editableWhen,
- * cross-doc ref/hasRole checks, remove guards, and atomic cross-document numeric effects.
+ * Enforces access rules, server fills, state moves + guards + stamps, immutability, editableWhen,
+ * removableWhen, cross-doc ref/hasRole checks, remove guards, and atomic cross-document numeric effects.
  */
 export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchResult {
   const { docName, schema, patch, actor, roles, rolesSource, memberNames, schemas } = input;
@@ -98,6 +101,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
   const fields = schema.fields ?? {};
   const collections = schema.collections ?? {};
   const fieldCheckCtx: FieldCheckContext = { docs: workDocs, rolesSource, memberNames };
+  const pendingMoveChecks: Array<() => void> = [];
 
   for (const op of patch) {
     const rootDoc = workDocs[docName];
@@ -188,6 +192,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
         } else if (op.op === "remove") {
           if (col.allowRemove === false) throw new Error(`Removing items at "${op.path}" is not allowed in "${docName}"`);
           assertWrite(isCapabilityActor(actor) ? col.remove : (col.remove ?? col.write ?? schema.write), actor, itemCtx, op.path);
+          if (col.removableWhen && existingItem && !matchesEditableWhen(col.removableWhen, existingItem)) {
+            throw new Error(col.removableWhen.message ?? `Item "${itemKey}" cannot be removed in the current state`);
+          }
           checkRemoveGuards(col, itemKey, existingItem, workDocs);
           if (existingItem) {
             applyNumericEffects(col, { kind: "remove" }, existingItem, workDocs, mutatedDocs);
@@ -228,6 +235,9 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           const nestedSchema = col.nested[fieldName]!;
           if (op.op !== "test" && nestedSchema.immutable) {
             throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${fieldName}" cannot be changed`));
+          }
+          if (op.op !== "test" && nestedSchema.editableWhen && !matchesEditableWhen(nestedSchema.editableWhen, existingItem)) {
+            throw new Error(nestedSchema.editableWhen.message ?? `Nested collection "${fieldName}" cannot be edited in the current state`);
           }
           if (op.op !== "test" && isFieldLockedByNumericEffect(col, fieldName, existingItem)) {
             throw new Error(`Nested collection "${fieldName}" cannot be changed after numeric effect applied`);
@@ -283,10 +293,22 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
           if (!matched) {
             throw new Error(`Write access denied for move "${String(currentVal)}" -> "${nextVal}" on "${op.path}"`);
           }
+          checkPreventGuards(matched.preventWhen, itemKey, existingItem, workDocs, `move to "${nextVal}"`);
           workDocs[docName] = applyPatch(rootDoc, [op]);
           const updatedItem = getItemByKey(col, (workDocs[docName] as Record<string, unknown>)[top], itemKey)!;
           if (matched.stampField) {
             updatedItem[matched.stampField] = computeNextSequence(existingItems, matched.stampField, 1);
+          }
+          if (matched.stampActor) {
+            updatedItem[matched.stampActor] = actor?.memberId ?? "anonymous";
+          }
+          if (matched.where) {
+            const whereRule = matched.where;
+            const whereMsg = matched.whereMessage ?? `Move "${String(currentVal)}" -> "${nextVal}" on "${op.path}" requires preconditions to be met`;
+            pendingMoveChecks.push(() => {
+              const finalItem = getItemByKey(col, (workDocs[docName] as Record<string, unknown>)[top], itemKey);
+              if (!finalItem || !matchesWhere(whereRule, finalItem)) throw new Error(whereMsg);
+            });
           }
           applyNumericEffects(
             col,
@@ -300,6 +322,7 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
 
         // Regular item field
         if (field.fill) throw new Error(field.fillMessage ?? `${fieldName} is the server's to fill`);
+        if (isServerStampedField(col, fieldName)) throw new Error(field.fillMessage ?? `${fieldName} is the server's to stamp`);
         if (field.immutable) throw new Error(immutableMsg(field.immutable, `Field "${op.path}" cannot be changed`));
         if (isFieldLockedByNumericEffect(col, fieldName, existingItem)) {
           throw new Error(`Field "${op.path}" cannot be changed after numeric effect applied`);
@@ -324,12 +347,16 @@ export function evaluateSchemaPatch(input: EvaluatePatchInput): EvaluatePatchRes
       if (nestedSchema?.immutable) {
         throw new Error(immutableMsg(nestedSchema.immutable, `Nested collection "${nestedName}" cannot be changed`));
       }
+      if (nestedSchema?.editableWhen && existingItem && !matchesEditableWhen(nestedSchema.editableWhen, existingItem)) {
+        throw new Error(nestedSchema.editableWhen.message ?? `Nested collection "${nestedName}" cannot be edited in the current state`);
+      }
       throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
     }
 
     throw new Error(`Path "${op.path}" is not declared in schema for "${docName}"`);
   }
 
+  for (const check of pendingMoveChecks) check();
   validateDocumentWithSchema(docName, schema, workDocs[docName]);
   const updatedDocs: Record<string, unknown> = { [docName]: workDocs[docName] };
   for (const name of mutatedDocs) {

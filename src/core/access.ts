@@ -29,12 +29,14 @@ export interface RolesSource {
 export type AccessRule =
   | "public"
   | "all"
+  | "human"
   | "bdfl"
   | "holder"
   | string[]
-  | { role: string }
-  | { party: string }
-  | { any: AccessRule[] };
+  | { role: string; humanOnly?: boolean }
+  | { party: string; humanOnly?: boolean }
+  | { any: AccessRule[] }
+  | { all: AccessRule[] };
 
 export interface AccessContext {
   roles?: ReadonlySet<string>;
@@ -59,11 +61,13 @@ export function isCapabilityActor(actor: Actor | null | undefined): boolean {
  * Evaluates an AccessRule strictly:
  * - "public": anyone (including unauthenticated / capability holders)
  * - "all": any signed-in member or agent (never capability holders)
+ * - "human": any signed-in human member (never AI agents or capability holders)
  * - "bdfl": only BDFL (never capability holders)
  * - "holder": only a capability actor whose scope matches the target item
- * - { role }: strict role membership (NO implicit BDFL bypass)
- * - { party }: actor.memberId === item[party] (NO implicit BDFL bypass)
+ * - { role, humanOnly? }: strict role membership (NO implicit BDFL bypass)
+ * - { party, humanOnly? }: actor.memberId === item[party] (NO implicit BDFL bypass)
  * - { any }: at least one sub-rule matches
+ * - { all }: every sub-rule matches
  * - string[]: memberId in list (or BDFL for legacy compatibility)
  */
 export function matchesAccessRule(
@@ -86,6 +90,7 @@ export function matchesAccessRule(
   }
 
   if (rule === "all") return !isCap;
+  if (rule === "human") return !isCap && !actor.isAgent;
   if (rule === "bdfl") return !isCap && actor.isBdfl;
 
   if (Array.isArray(rule)) {
@@ -93,17 +98,22 @@ export function matchesAccessRule(
   }
 
   if ("role" in rule) {
+    if (rule.humanOnly && actor.isAgent) return false;
     return !isCap && Boolean(ctx.roles?.has(rule.role));
   }
 
   if ("party" in rule) {
-    if (isCap || !ctx.item) return false;
+    if (isCap || !ctx.item || (rule.humanOnly && actor.isAgent)) return false;
     const partyVal = Object.hasOwn(ctx.item, rule.party) ? ctx.item[rule.party] : undefined;
     return typeof partyVal === "string" && partyVal === actor.memberId;
   }
 
   if ("any" in rule) {
     return rule.any.some((sub) => matchesAccessRule(sub, actor, ctx));
+  }
+
+  if ("all" in rule) {
+    return rule.all.every((sub) => matchesAccessRule(sub, actor, ctx));
   }
 
   return false;

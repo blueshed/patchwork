@@ -35,6 +35,9 @@ export function collectRuleDocs(
       if (field.fill?.kind === "copy") names.add(field.fill.fromDoc);
       if (field.ref) names.add(field.ref.doc);
       if (field.hasRole && rolesSource) names.add(rolesSource.doc);
+      for (const move of field.moves ?? []) {
+        for (const guard of move.preventWhen ?? []) names.add(guard.doc);
+      }
     }
   };
 

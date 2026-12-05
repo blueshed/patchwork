@@ -18,6 +18,12 @@ import {
   type MembersDocument,
   type PresenceSnapshot,
 } from "./auth.ts";
+import {
+  executeBatchPatch,
+  type BatchPatchEntry,
+  type BatchPatchOptions,
+  type BatchPatchResultItem,
+} from "./doc-batch.ts";
 import { applyPatch, isRecord, VALID_DOC_NAME, type JsonPatchOperation } from "./json-patch.ts";
 import { collectGuardDocs } from "./rules-checks.ts";
 import { collectRuleDocs } from "./rules-effects.ts";
@@ -27,11 +33,9 @@ import {
   schemaNeedsPerSocketProjection,
 } from "./rules-eval.ts";
 import type { DocumentSchema, DocumentSchemas } from "./schema.ts";
-import {
-  parseDocTarget,
-  type DocumentInfo,
-  type JsonDocumentStore,
-} from "./store.ts";
+import { parseDocTarget, type DocumentInfo, type JsonDocumentStore } from "./store.ts";
+
+export type { BatchPatchEntry, BatchPatchOptions, BatchPatchResultItem };
 
 export interface PatchDocumentOptions {
   expectedRev?: number;
@@ -53,8 +57,7 @@ export interface DocAccessOptions {
 export function extractCapabilityCode(req: Request): string | null {
   const header = req.headers.get("x-capability-code");
   if (header && header.trim()) return header.trim();
-  const url = new URL(req.url);
-  const query = url.searchParams.get("code");
+  const query = new URL(req.url).searchParams.get("code");
   return query && query.trim() ? query.trim() : null;
 }
 
@@ -98,18 +101,12 @@ export function createDocAccess(options: DocAccessOptions) {
     }
   }
 
-  async function readGuardDocs(
-    schema: DocumentSchema | undefined,
-  ): Promise<Record<string, unknown> | undefined> {
+  async function readGuardDocs(schema: DocumentSchema | undefined): Promise<Record<string, unknown> | undefined> {
     const names = collectGuardDocs(schema);
     if (names.length === 0) return undefined;
     const docs: Record<string, unknown> = {};
     for (const name of names) {
-      try {
-        docs[name] = await store.get(name);
-      } catch {
-        // Ignore guard doc not yet created
-      }
+      try { docs[name] = await store.get(name); } catch { /* ignore missing guard doc */ }
     }
     return docs;
   }
@@ -127,11 +124,7 @@ export function createDocAccess(options: DocAccessOptions) {
     if (!code || capabilityDocNames.length === 0 || !schemas) return null;
     const docs: Record<string, unknown> = {};
     for (const docName of capabilityDocNames) {
-      try {
-        docs[docName] = await store.get(docName);
-      } catch {
-        // Ignore missing doc
-      }
+      try { docs[docName] = await store.get(docName); } catch { /* ignore missing doc */ }
     }
     return resolveCapabilityActor(code, schemas, docs);
   }
@@ -153,15 +146,13 @@ export function createDocAccess(options: DocAccessOptions) {
       }
     }
     const code = extractCapabilityCode(req);
-    if (code) return resolveCapability(code);
-    return null;
+    return code ? resolveCapability(code) : null;
   }
 
   async function resolveRoles(actor: Actor | null): Promise<Set<string>> {
     if (!actor || isCapabilityActor(actor) || !rolesSource) return new Set();
     try {
-      const rolesDoc = await store.get(rolesSource.doc);
-      return resolveActorRoles(actor, rolesDoc, rolesSource);
+      return resolveActorRoles(actor, await store.get(rolesSource.doc), rolesSource);
     } catch {
       return new Set();
     }
@@ -190,9 +181,7 @@ export function createDocAccess(options: DocAccessOptions) {
     if (!rootToken) return true;
     if (rule === "public") return true;
     if (!actor) return false;
-    if (membersDoc && !membersDoc.members.some((m) => m.id === actor.memberId)) {
-      return false;
-    }
+    if (membersDoc && !membersDoc.members.some((m) => m.id === actor.memberId)) return false;
     if (viewDef) {
       if (viewDef.read) return matchesAccessRule(viewDef.read, actor, { doc: base, roles });
       return viewDef.deps.every((dep) => canRead(actor, dep, membersDoc, roles));
@@ -212,8 +201,7 @@ export function createDocAccess(options: DocAccessOptions) {
     roles?: ReadonlySet<string>,
   ): void {
     if (!canRead(actor, target, membersDoc, roles)) {
-      const base = parseDocTarget(target).name;
-      throw new Error(`Read access denied for "${base}"`);
+      throw new Error(`Read access denied for "${parseDocTarget(target).name}"`);
     }
   }
 
@@ -229,9 +217,7 @@ export function createDocAccess(options: DocAccessOptions) {
   function needsPerSocketProjection(target: string): boolean {
     const base = parseDocTarget(target).name;
     if (store.isParameterizedView(base) || store.isViewerScopedView(base)) return true;
-    if (rootToken || capabilityDocNames.length > 0) {
-      return schemaNeedsPerSocketProjection(schemas?.[base]);
-    }
+    if (rootToken || capabilityDocNames.length > 0) return schemaNeedsPerSocketProjection(schemas?.[base]);
     return false;
   }
 
@@ -254,8 +240,7 @@ export function createDocAccess(options: DocAccessOptions) {
     const raw = await store.get(target, { actor, roles, authEnabled });
     const schema = schemas?.[base];
     if (schema && authEnabled) {
-      const guardDocs = await readGuardDocs(schema);
-      return projectDocumentForActor(base, schema, raw, actor, roles, guardDocs);
+      return projectDocumentForActor(base, schema, raw, actor, roles, await readGuardDocs(schema));
     }
     return raw;
   }
@@ -351,6 +336,19 @@ export function createDocAccess(options: DocAccessOptions) {
     return updated;
   }
 
+  async function patchDocuments(
+    actor: Actor | null,
+    entries: BatchPatchEntry[],
+    opts: BatchPatchOptions = {},
+  ): Promise<BatchPatchResultItem[]> {
+    return executeBatchPatch(
+      { store, rootToken, docPolicies, schemas, rolesSource, getMembersDoc, resolveRoles, canRead, readGuardDocs, recordActivity },
+      actor,
+      entries,
+      opts,
+    );
+  }
+
   /** Strips unreadable `doc://` cards from a workspace document before SSR delivery. */
   function filterWorkspaceDoc(
     workspaceDoc: unknown,
@@ -362,16 +360,11 @@ export function createDocAccess(options: DocAccessOptions) {
     const out: Record<string, unknown> = { ...workspaceDoc };
     for (const [key, val] of Object.entries(out)) {
       if (!Array.isArray(val)) continue;
-      const hasRefs = val.some(
-        (item) => isRecord(item) && typeof item.ref === "string" && item.ref.startsWith("doc://"),
-      );
+      const hasRefs = val.some((item) => isRecord(item) && typeof item.ref === "string" && item.ref.startsWith("doc://"));
       if (!hasRefs) continue;
       out[key] = val.filter((item) => {
-        if (!isRecord(item) || typeof item.ref !== "string" || !item.ref.startsWith("doc://")) {
-          return true;
-        }
-        const target = item.ref.slice("doc://".length);
-        return canRead(actor, target, membersDoc, roles);
+        if (!isRecord(item) || typeof item.ref !== "string" || !item.ref.startsWith("doc://")) return true;
+        return canRead(actor, item.ref.slice("doc://".length), membersDoc, roles);
       });
     }
     return out;
@@ -391,6 +384,7 @@ export function createDocAccess(options: DocAccessOptions) {
     readDocument,
     createDocument,
     patchDocument,
+    patchDocuments,
     filterWorkspaceDoc,
   };
 }

@@ -1,5 +1,26 @@
 @import "@awesome.me/webawesome/dist/styles/webawesome.css";
 
+:root {
+  color-scheme: light dark;
+
+  --pw-surface-canvas: light-dark(#f8fafc, #0f172a);
+  --pw-surface-card: light-dark(#ffffff, #1e293b);
+  --pw-surface-subtle: light-dark(#f1f5f9, #172033);
+  --pw-surface-border: light-dark(#e2e8f0, #334155);
+
+  --pw-text-normal: light-dark(#0f172a, #f1f5f9);
+  --pw-text-quiet: light-dark(#475569, #94a3b8);
+
+  --pw-status-ok: light-dark(#16a34a, #4ade80);
+  --pw-status-ok-bg: light-dark(#dcfce7, #14532d);
+  --pw-status-warn: light-dark(#d97706, #fbbf24);
+  --pw-status-warn-bg: light-dark(#fef3c7, #451a03);
+  --pw-status-danger: light-dark(#dc2626, #f87171);
+  --pw-status-danger-bg: light-dark(#fee2e2, #450a0a);
+  --pw-status-info: light-dark(#2563eb, #60a5fa);
+  --pw-status-info-bg: light-dark(#dbeafe, #172554);
+}
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -8,8 +29,8 @@ body {
   padding: var(--wa-space-l);
   box-sizing: border-box;
   font-family: var(--wa-font-family-body);
-  background-color: var(--wa-color-surface-lowered);
-  color: var(--wa-color-text-normal);
+  background-color: var(--wa-color-surface-lowered, var(--pw-surface-canvas));
+  color: var(--wa-color-text-normal, var(--pw-text-normal));
 }
 
 main {
@@ -29,9 +50,9 @@ main {
   padding: 0.25rem 0.65rem;
   border-radius: 999px;
   font-size: var(--wa-font-size-xs);
-  background: var(--wa-color-surface-default);
-  border: 1px solid var(--wa-color-surface-border);
-  color: var(--wa-color-text-quiet);
+  background: var(--wa-color-surface-default, var(--pw-surface-card));
+  border: 1px solid var(--wa-color-surface-border, var(--pw-surface-border));
+  color: var(--wa-color-text-quiet, var(--pw-text-quiet));
   box-shadow: var(--wa-shadow-s);
   opacity: 0;
   transition: opacity 180ms ease;
@@ -42,7 +63,7 @@ main {
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
-  background: var(--wa-color-neutral-fill-loud);
+  background: var(--wa-color-neutral-fill-loud, var(--pw-text-quiet));
 }
 
 html[data-sync-state] .sync-pill {
@@ -50,7 +71,7 @@ html[data-sync-state] .sync-pill {
 }
 
 html[data-sync-state="connected"] .sync-dot {
-  background: #16a34a;
+  background: var(--pw-status-ok);
 }
 
 html[data-sync-state="connected"] .sync-label::after {
@@ -59,7 +80,7 @@ html[data-sync-state="connected"] .sync-label::after {
 
 html[data-sync-state="connecting"] .sync-dot,
 html[data-sync-state="reconnecting"] .sync-dot {
-  background: #d97706;
+  background: var(--pw-status-warn);
 }
 
 html[data-sync-state="connecting"] .sync-label::after {
@@ -71,7 +92,7 @@ html[data-sync-state="reconnecting"] .sync-label::after {
 }
 
 html[data-sync-state="offline"] .sync-dot {
-  background: #dc2626;
+  background: var(--pw-status-danger);
 }
 
 html[data-sync-state="offline"] .sync-label::after {

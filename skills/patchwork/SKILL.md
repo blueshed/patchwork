@@ -1,6 +1,6 @@
 ---
 name: patchwork
-description: Build, extend, test, and deploy live multiplayer web apps with patchwork (Bun, Light DOM state, native Web Components, RFC 6902 JSON Patch, declarative schemas/rules, collection views, link auth, and MCP). Use whenever creating or modifying a patchwork app, schema, view, Web Component, or test.
+description: Build, extend, test, and deploy live multiplayer web apps with patchwork (Bun, Light DOM state, native Web Components, RFC 6902 JSON Patch, declarative schemas/rules, collection views, link auth, attachments, and extensible MCP). Use whenever creating or modifying a patchwork app, schema, view, Web Component, or test.
 ---
 
 # Building Apps with Patchwork
@@ -21,11 +21,12 @@ Patchwork is a framework-free live multiplayer web runtime on Bun. Plain JSON fi
 data/                     # Live JSON documents (never commit members.json or activity.jsonl)
   workspace.json          # Page layout linking cards via { "tag": "...", "ref": "doc://<name>" }
   <doc>.json              # Domain JSON documents
+  files/                  # Optional uploaded attachments (when attachments is enabled)
 src/
   server.ts               # Thin entrypoint calling createAppServer(...) + installGracefulShutdown(...)
   app/
     index.html            # Minimal HTML shell with <main data-doc="workspace"></main>
-    styles.css            # Base layout + html[data-sync-state] styling
+    styles.css            # Base layout + light-dark() tokens + html[data-sync-state] styling
     client.ts             # registerLucideIcons(...), observeDomDocuments(), component imports
     views.ts              # APP_SCHEMAS, APP_COLLECTION_VIEWS, APP_VIEWS
     components/           # Native Web Components using htmlTemplate()
@@ -33,10 +34,10 @@ src/
 
 ## Package Exports
 
-- `patchwork`: `createAppServer`, `resolveRootToken`, `resolveSealKey`, `installGracefulShutdown`, `drainServer`, `createCollectionView`, `validateSchemas`, `JsonDocumentStore`, schema/rule types, JSON Patch helpers, proxy/rate-limit helpers.
+- `patchwork`: `createAppServer`, `resolveRootToken`, `resolveSealKey`, `installGracefulShutdown`, `drainServer`, `createCollectionView`, `validateSchemas`, `loadMarkdownSkill`, `DEFAULT_HTML_CSP`, `JsonDocumentStore`, schema/rule types, JSON Patch helpers, proxy/rate-limit helpers.
 - `patchwork/client`: `observeDomDocuments`, `createDomSyncClient`, `emitDocPatch`, `readAffordances`, `getItemKey`, `htmlTemplate`, `registerLucideIcons`, `addLucideIcons`, `applyPatchToElement`, `encodePointerSegment`.
 - `patchwork/client/icons`: Core Lucide icons + `addLucideIcons` / `registerLucideIcons(extraIcons)`.
-- `patchwork/client/members-card`: Registers `<members-card>` modal (invite, online presence, read-only, replace link, agent links with Copy MCP config).
+- `patchwork/client/members-card`: Registers `<members-card>` modal (supports `inline` attribute & `::part(trigger)` for headers; invite, online presence, read-only, replace link, agent links with Copy MCP config).
 - `patchwork/mcp` & `patchwork-mcp` CLI: MCP server + stdio bridge (`--url`, `--token`, `--code`, `--doctor`).
 - `patchwork/test`: `createAppHarness` story testing harness.
 
@@ -44,7 +45,7 @@ src/
 
 ```ts
 import index from "./app/index.html";
-import { createAppServer, installGracefulShutdown, resolveRootToken } from "patchwork";
+import { createAppServer, installGracefulShutdown, loadMarkdownSkill, resolveRootToken } from "patchwork";
 import { APP_COLLECTION_VIEWS, APP_SCHEMAS, APP_VIEWS } from "./app/views.ts";
 
 export function createServer(options = {}) {
@@ -53,15 +54,26 @@ export function createServer(options = {}) {
     schemas: APP_SCHEMAS,
     collectionViews: APP_COLLECTION_VIEWS,
     views: APP_VIEWS,
+    attachments: true, // optional: request_upload_url MCP tool + PUT /uploads/:token + POST /uploads + GET /files/:id
+    mcp: {
+      instructions: "App-specific rules shown to MCP agents on initialize.",
+      guide: loadMarkdownSkill("./skills/domain.md"), // appended to patchwork://guide
+      prompts: [
+        { name: "domain-rules", description: "Domain rules", content: loadMarkdownSkill("./skills/domain.md") },
+      ],
+    },
     ...options,
   });
 }
 
 if (import.meta.main) {
-  const server = createServer({ rootToken: resolveRootToken() });
+  const rootToken = resolveRootToken();
+  const server = createServer({ rootToken });
   installGracefulShutdown(server);
 }
 ```
+
+Use `onRequest?: (req, ctx) => Response | null` on `createAppServer` when you need a custom HTTP route sharing Patchwork's `ctx.authenticate()`, `ctx.resolveRoles()`, `ctx.sealKey`, `ctx.store`, and `ctx.origin`, and `csp?: string` to override `DEFAULT_HTML_CSP`.
 
 ## Declarative Schemas & Rules
 
@@ -83,6 +95,7 @@ export const APP_SCHEMAS: DocumentSchemas = {
         readItem: { any: ["all", "holder"] },
         add: "all",
         remove: { role: "manager" },
+        removableWhen: { field: "status", equals: "open" },
         fields: {
           number: { type: "number", fill: { kind: "sequence", start: 1 } },
           code: { type: "string", fill: { kind: "secret" } },
@@ -93,12 +106,20 @@ export const APP_SCHEMAS: DocumentSchemas = {
           total: { type: "number", fill: { kind: "product", leftField: "unitPrice", rightField: "qty" } },
           assignee: { type: "string", hasRole: { role: "kitchen", message: "{name} isn't in kitchen" } },
           readySeq: { type: "number", integer: true, min: 0, fill: { kind: "initial", value: 0 } },
+          approvedBy: { type: "string" },
           status: {
             type: "string",
             enum: ["open", "ready", "cancelled"],
             fill: { kind: "initial", value: "open" },
             moves: [
-              { from: "open", to: "ready", by: { role: "kitchen" }, stampField: "readySeq" },
+              {
+                from: "open",
+                to: "ready",
+                by: { role: "kitchen", humanOnly: true },
+                where: { assignee: { present: true } },
+                stampField: "readySeq",
+                stampActor: "approvedBy",
+              },
               { from: "open", to: "cancelled", by: { any: ["holder", { role: "manager" }] } },
             ],
           },
@@ -125,17 +146,19 @@ export const APP_SCHEMAS: DocumentSchemas = {
 
 - `"public"`: Anyone, including unauthenticated visitors and capability holders.
 - `"all"`: Any signed-in member or agent (**never** capability holders).
+- `"human"`: Any signed-in **human** member (rejects AI agent links and capability holders).
 - `"bdfl"`: Only the BDFL (root token owner).
 - `"holder"`: Only a capability actor whose `?code=` / `x-capability-code` matches that exact item.
-- `{ role: "kitchen" }`: Strict check against `rolesSource` (BDFL must hold the role too).
-- `{ party: "supplier" }`: Strict check that `actor.memberId === item.supplier`.
-- `{ any: [...] }`: Succeeds if any sub-rule matches.
+- `{ role: "kitchen", humanOnly?: true }`: Strict check against `rolesSource` (BDFL must hold the role too; `humanOnly: true` blocks agents inheriting the role).
+- `{ party: "supplier", humanOnly?: true }`: Strict check that `actor.memberId === item.supplier`.
+- `{ any: [...] }` / `{ all: [...] }`: Logical OR / AND across sub-rules (e.g. `{ all: ["human", { role: "bookkeeper" }] }`).
 
 ### Key Rules to Remember
 
-- Never send `fill`-managed fields in patches; the server computes them (including recomputing `product`/`sum` on edits).
-- Use `preventRemoveWhen` on referenced collections (e.g. `menu`) to block deleting items still referenced by active records; `canRemove` affordances re-sync live over `/ws`.
-- `validateSchemas()` and `validateCollectionViews()` run automatically at server boot and fail fast on typos.
+- Never send `fill`-managed, `stampField`, or `stampActor` fields in patches; the server computes/stamps them (including recomputing `product`/`sum` on edits).
+- `MoveRule` supports `where` (post-patch item preconditions, including `{ present: true }` for non-empty values, so fields can be set + moved in one patch), `whereMessage`, `preventWhen` (cross-doc guards with optional `keyField`), `stampField`, and `stampActor`.
+- Use `removableWhen` on collections, `editableWhen` on fields or `nested` collections, and `preventRemoveWhen` on referenced collections — `allowedMoves`, `canRemove`, and `editableFields` re-sync live over `/ws`.
+- `validateSchemas()` and `validateCollectionViews()` run automatically at boot and fail fast on typos or unsafe HTML attribute names (`onclick`, `style`, etc.; safe `on*` fields like `online`, `onHold`, `oneOff` are allowed).
 
 ## Declarative Collection Views & Rollups
 
@@ -170,9 +193,10 @@ Collection views automatically inherit `read`, `readItem`, and `capabilityField`
 - Read keyed collection items from `<slot name="items">` using `getItemKey(el)` (`data-key` / `id`).
 - Emit changes with `emitDocPatch(this, patch, optionalBackingDoc)` and read server-projected affordances with `readAffordances(itemEl)` (`allowedMoves`, `canRemove`, `editableFields`).
 - Listen for `doc-patched` for live reactions and `doc-error` for server refusal toasts.
-- Style connection state with `html[data-sync-state="connected" | "connecting" | "reconnecting" | "offline"]`.
-- Register any extra Lucide icons once in `src/app/client.ts` via `registerLucideIcons({ rocket: Rocket, ... })`.
-- Never write `on*` attributes, `style`, `src`, `href`, or `srcdoc` into JSON documents — `dom-patch` strips/refuses unsafe attributes everywhere.
+- Style connection state with `html[data-sync-state="connected" | "connecting" | "reconnecting" | "offline"]` and light/dark themes with `--pw-*` `light-dark(...)` tokens in `styles.css`.
+- Place `<members-card inline>` inside any page header (style trigger via `::part(trigger)`).
+- Register extra Lucide icons once in `src/app/client.ts` via `registerLucideIcons({ rocket: Rocket, ... })` (`DEFAULT_HTML_CSP` allows `connect-src 'self' data:` so `<wa-icon>` works out of the box).
+- Never write event handler attributes (`onclick`, `onload`), `style`, `src`, `href`, or `srcdoc` into JSON documents — `dom-patch` strips/refuses unsafe attributes everywhere.
 
 ## Story Testing (`patchwork/test`)
 
@@ -199,29 +223,32 @@ describe("my app", () => {
     try {
       const bdfl = app.asBdfl();
       const alice = await app.invite("Alice");
-      const bot = await alice.asAgent("Triage Bot");
+      const bot = await app.asAgent("Triage Bot", alice.client);
 
-      await bot.patch("checklist", [
+      await bot.client.patch("checklist", [
         { op: "add", path: "/items/t1", value: { text: "Ship it", done: false, order: 1 } },
       ]);
       const doc = await bdfl.read<{ items: Record<string, { text: string }> }>("checklist");
       expect(doc.items.t1?.text).toBe("Ship it");
     } finally {
-      await app.stop();
+      app.stop();
     }
   });
 });
 ```
 
-## MCP & AI Agents
+## MCP, Attachments & Atomic Multi-Doc Batches
 
-- Connected MCP agents receive automatic `instructions` on `initialize`, a live `patchwork://guide` resource, a `patchwork-guide` prompt, tool annotations, URI templates (`resources/templates/list`), `expectedRev` conflict guards, `dryRun` diff previews, and live SSE `notifications/resources/updated`.
+- Connected MCP agents receive `initialize` `instructions`, a live `patchwork://guide` resource, `patchwork-guide` prompt, tool annotations, URI templates (`resources/templates/list`), `expectedRev` conflict guards, `dryRun` diff previews, atomic multi-doc `patch_documents`, and live SSE `notifications/resources/updated`.
+- Extend MCP with `createAppServer({ mcp: { instructions, guide, prompts, tools } })` — custom prompts and tools accept optional `access: AccessRule` filtering per caller.
+- Enable binary uploads (receipts, PDFs, CSVs) with `createAppServer({ attachments: true | AttachmentsOptions })`: agents call `request_upload_url` → `PUT /uploads/:token` (single-use HMAC-sealed URL with MIME allowlist & size cap; SVG/HTML excluded by default), browsers `POST /uploads`, and downloads serve at authenticated `GET /files/:id` with `X-Content-Type-Options: nosniff`.
+- Send atomic multi-doc patches over WebSocket with `{ type: "batch-patch", patches: [{ doc, patch, expectedRev? }, ...] }` or over MCP via `patch_documents` (all rule checks run together; any error rolls back all docs).
 - Verify any running server with: `bun run mcp -- --url http://localhost:3000 --token <token> --doctor` (or `--code <cap-code>`).
 
 ## Production & Ops Checklist
 
 - Set `ROOT_TOKEN` in production — `NODE_ENV=production` refuses to boot open unless `PATCHWORK_ALLOW_OPEN=1` (or `allowOpenInProduction: true`) is explicitly set.
-- Set `SEAL_KEY` independently of `ROOT_TOKEN` so rotating `ROOT_TOKEN` does not invalidate existing sealed member/agent links.
+- Set `SEAL_KEY` independently of `ROOT_TOKEN` so rotating `ROOT_TOKEN` does not invalidate existing sealed member/agent links or upload tokens.
 - Behind Caddy/nginx/Fly/Cloudflare, set `TRUST_PROXY=1` and `PUBLIC_ORIGIN=https://your-domain.example`.
 - Call `installGracefulShutdown(server)` in your entrypoint for clean `SIGTERM`/`SIGINT` draining.
 - Always run `bun check` (never install `tsc`) and `bun test`. Never commit `.env*`, `data/members.json`, or `data/activity.jsonl`.

@@ -51,11 +51,22 @@ function matchesScalarOrList(
   return actual === expected;
 }
 
+function isValuePresent(actual: unknown): boolean {
+  if (actual === undefined || actual === null) return false;
+  if (typeof actual === "string") return actual.trim().length > 0;
+  return true;
+}
+
 function matchesPredicate(predicate: FieldPredicate, actual: unknown): boolean {
-  if (typeof predicate === "object" && predicate !== null && "not" in predicate) {
-    return !matchesScalarOrList(predicate.not, actual);
+  if (typeof predicate === "object" && predicate !== null) {
+    if ("present" in predicate) {
+      return predicate.present ? isValuePresent(actual) : !isValuePresent(actual);
+    }
+    if ("not" in predicate) {
+      return !matchesScalarOrList(predicate.not, actual);
+    }
   }
-  return matchesScalarOrList(predicate, actual);
+  return matchesScalarOrList(predicate as ScalarValue | ReadonlyArray<ScalarValue>, actual);
 }
 
 export function matchesWhere(
@@ -77,7 +88,7 @@ function getCollectionItems(doc: unknown, collectionName: string): Record<string
   return [];
 }
 
-/** Counts how many matching items in `guard.doc/guard.collection` reference `itemKey`. */
+/** Counts how many matching items in `guard.doc/guard.collection` match `guard` (and `itemKey` if `keyField` is set). */
 export function countGuardReferences(
   guard: RemoveGuard,
   itemKey: string,
@@ -87,26 +98,36 @@ export function countGuardReferences(
   let count = 0;
   for (const refItem of items) {
     if (!matchesWhere(guard.where, refItem)) continue;
+    if (!guard.keyField) {
+      if (guard.forEach) {
+        const rows = Array.isArray(refItem[guard.forEach]) ? refItem[guard.forEach] as unknown[] : [];
+        if (rows.length > 0) count += 1;
+      } else {
+        count += 1;
+      }
+      continue;
+    }
     const rows = guard.forEach
       ? (Array.isArray(refItem[guard.forEach]) ? (refItem[guard.forEach] as unknown[]) : []).filter(
           isRecord,
         )
       : [refItem];
-    if (rows.some((row) => row[guard.keyField] === itemKey)) {
+    if (rows.some((row) => row[guard.keyField!] === itemKey)) {
       count += 1;
     }
   }
   return count;
 }
 
-/** Throws if any `preventRemoveWhen` guard currently matches `itemKey`. */
-export function checkRemoveGuards(
-  col: CollectionSchema,
+/** Throws if any guard in `guards` currently matches `itemKey` / `docs`. */
+export function checkPreventGuards(
+  guards: RemoveGuard[] | undefined,
   itemKey: string,
   item: Record<string, unknown> | undefined,
   docs: Record<string, unknown>,
+  actionLabel = "remove",
 ): void {
-  for (const guard of col.preventRemoveWhen ?? []) {
+  for (const guard of guards ?? []) {
     const count = countGuardReferences(guard, itemKey, docs);
     if (count === 0) continue;
     const vars: Record<string, string> = {
@@ -116,9 +137,32 @@ export function checkRemoveGuards(
     };
     const msg = guard.message
       ? formatTemplate(guard.message, vars)
-      : `Cannot remove "${itemKey}": referenced by ${count} item(s) in "${guard.doc}/${guard.collection}"`;
+      : `Cannot ${actionLabel} "${itemKey}": blocked by ${count} item(s) in "${guard.doc}/${guard.collection}"`;
     throw new Error(msg);
   }
+}
+
+/** Throws if any `preventRemoveWhen` guard currently matches `itemKey`. */
+export function checkRemoveGuards(
+  col: CollectionSchema,
+  itemKey: string,
+  item: Record<string, unknown> | undefined,
+  docs: Record<string, unknown>,
+): void {
+  checkPreventGuards(col.preventRemoveWhen, itemKey, item, docs, "remove");
+}
+
+/** Returns true if any guard in `guards` currently blocks `itemKey`. */
+export function isBlockedByGuards(
+  guards: RemoveGuard[] | undefined,
+  itemKey: string,
+  docs: Record<string, unknown> | undefined,
+): boolean {
+  if (!guards?.length || !docs) return false;
+  return guards.some((guard) => {
+    if (guard.keyField && !itemKey) return false;
+    return countGuardReferences(guard, itemKey, docs) > 0;
+  });
 }
 
 /** Returns true when removing `itemKey` would be refused by a `preventRemoveWhen` guard. */
@@ -127,8 +171,17 @@ export function isItemBlockedFromRemoval(
   itemKey: string,
   docs: Record<string, unknown> | undefined,
 ): boolean {
-  if (!col.preventRemoveWhen?.length || !docs || !itemKey) return false;
-  return col.preventRemoveWhen.some((guard) => countGuardReferences(guard, itemKey, docs) > 0);
+  return isBlockedByGuards(col.preventRemoveWhen, itemKey, docs);
+}
+
+/** Returns true if `fieldName` is server-stamped by any move rule (`stampField` or `stampActor`). */
+export function isServerStampedField(col: CollectionSchema, fieldName: string): boolean {
+  for (const field of Object.values(col.fields)) {
+    for (const move of field.moves ?? []) {
+      if (move.stampField === fieldName || move.stampActor === fieldName) return true;
+    }
+  }
+  return false;
 }
 
 /** Collects unique document names needed to project truthful `canRemove` and `allowedMoves` affordances. */
@@ -137,6 +190,11 @@ export function collectGuardDocs(schema: DocumentSchema | undefined): string[] {
   const names = new Set<string>();
   for (const col of Object.values(schema.collections)) {
     for (const guard of col.preventRemoveWhen ?? []) names.add(guard.doc);
+    for (const field of Object.values(col.fields)) {
+      for (const move of field.moves ?? []) {
+        for (const guard of move.preventWhen ?? []) names.add(guard.doc);
+      }
+    }
     for (const effect of col.effects ?? []) {
       if (effect.on === "move" || effect.on === "remove") names.add(effect.targetDoc);
     }
@@ -297,7 +355,7 @@ export function isFieldLockedByNumericEffect(
   return false;
 }
 
-/** Enforces per-field write rules and initial move states on whole-item add. */
+/** Enforces per-field write rules, server-stamped fields, and initial move states on whole-item add. */
 export function assertWholeItemAddRules(
   col: CollectionSchema,
   rawItem: Record<string, unknown>,
@@ -307,6 +365,9 @@ export function assertWholeItemAddRules(
 ): void {
   for (const [k, field] of Object.entries(col.fields)) {
     if (!Object.hasOwn(rawItem, k) || rawItem[k] === undefined) continue;
+    if (isServerStampedField(col, k)) {
+      throw new Error(field.fillMessage ?? `${k} is the server's to stamp`);
+    }
     if (!field.required && actor !== undefined && field.write && !matchesAccessRule(field.write, actor, addCtx)) {
       throw new Error(`Write access denied for path "${basePath}/${k}"`);
     }

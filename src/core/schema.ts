@@ -1,10 +1,13 @@
 import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
+import { isSafeAttrName, toKebabCase } from "./client/dom-attrs.ts";
 import { isForbiddenKey, isRecord, VALID_DOC_NAME } from "./json-patch.ts";
 import type {
   DocumentSchema,
   DocumentSchemas,
+  EditableWhenRule,
   FieldSchema,
   NestedCollectionSchema,
+  RemoveGuard,
 } from "./schema-types.ts";
 import type { DocumentValidator } from "./store.ts";
 
@@ -147,13 +150,51 @@ function assertPartyFieldsExist(
     }
     return;
   }
-  if ("any" in rule) {
-    for (const sub of rule.any) assertPartyFieldsExist(sub, fields, context);
+  if ("any" in rule) for (const sub of rule.any) assertPartyFieldsExist(sub, fields, context);
+  if ("all" in rule) for (const sub of rule.all) assertPartyFieldsExist(sub, fields, context);
+}
+
+function assertEditableWhenFields(
+  rule: EditableWhenRule | undefined,
+  fields: Record<string, FieldSchema>,
+  ctx: string,
+  label: string,
+): void {
+  if (!rule) return;
+  const keys = "where" in rule ? Object.keys(rule.where) : [rule.field];
+  for (const k of keys) {
+    if (!(k in fields)) throw new Error(`Schema ${ctx}: ${label} references unknown field "${k}"`);
+  }
+}
+
+function validateGuardList(
+  guards: RemoveGuard[] | undefined,
+  schemas: DocumentSchemas,
+  ctx: string,
+  label: string,
+): void {
+  for (const guard of guards ?? []) {
+    const refSchema = schemas[guard.doc];
+    if (!refSchema) continue;
+    const refCol = refSchema.collections?.[guard.collection];
+    if (!refCol) throw new Error(`Schema ${ctx}: ${label} collection "${guard.doc}/${guard.collection}" not found`);
+    if (guard.keyField) {
+      const keySource = guard.forEach ? refCol.nested?.[guard.forEach]?.fields : refCol.fields;
+      if (!keySource || !(guard.keyField in keySource)) {
+        throw new Error(`Schema ${ctx}: ${label} keyField "${guard.keyField}" not found in "${guard.doc}/${guard.collection}"`);
+      }
+    }
+    for (const wk of Object.keys(guard.where ?? {})) {
+      if (!(wk in refCol.fields)) {
+        throw new Error(`Schema ${ctx}: ${label} where field "${wk}" not found in "${guard.doc}/${guard.collection}"`);
+      }
+    }
   }
 }
 
 function checkFieldDefinition(
   docName: string,
+  fieldName: string,
   path: string,
   field: FieldSchema,
   siblings: Record<string, FieldSchema>,
@@ -162,6 +203,11 @@ function checkFieldDefinition(
   rolesSource: RolesSource | undefined,
 ): void {
   const ctx = `"${docName}" field "${path}"`;
+  if (fieldName !== "tag" && fieldName !== "ref" && !isSafeAttrName(toKebabCase(fieldName))) {
+    throw new Error(
+      `Schema ${ctx}: field name "${fieldName}" maps to unsafe HTML attribute "${toKebabCase(fieldName)}" and cannot be projected into Light DOM (rename the field, e.g. prefix with "is" or use camelCase)`,
+    );
+  }
   if (field.min !== undefined && field.max !== undefined && field.min > field.max) {
     throw new Error(`Schema ${ctx}: min (${field.min}) cannot exceed max (${field.max})`);
   }
@@ -174,12 +220,7 @@ function checkFieldDefinition(
   }
   assertPartyFieldsExist(field.read, siblings, ctx);
   assertPartyFieldsExist(field.write, siblings, ctx);
-  if (field.editableWhen) {
-    const keys = "where" in field.editableWhen ? Object.keys(field.editableWhen.where) : [field.editableWhen.field];
-    for (const k of keys) {
-      if (!(k in siblings)) throw new Error(`Schema ${ctx}: editableWhen references unknown field "${k}"`);
-    }
-  }
+  assertEditableWhenFields(field.editableWhen, siblings, ctx, "editableWhen");
   if (field.fill) {
     const f = field.fill;
     if (f.kind === "initial") {
@@ -218,7 +259,8 @@ function checkFieldDefinition(
   if (field.moves?.length) {
     if (field.type !== "string") throw new Error(`Schema ${ctx}: moves require type "string"`);
     for (const move of field.moves) {
-      assertPartyFieldsExist(move.by, siblings, `${ctx} move to "${move.to}"`);
+      const mCtx = `${ctx} move to "${move.to}"`;
+      assertPartyFieldsExist(move.by, siblings, mCtx);
       if (field.enum) {
         if (!field.enum.includes(move.to)) throw new Error(`Schema ${ctx}: move destination "${move.to}" is not in enum`);
         for (const fromVal of Array.isArray(move.from) ? move.from : [move.from]) {
@@ -228,6 +270,13 @@ function checkFieldDefinition(
       if (move.stampField && siblings[move.stampField]?.type !== "number") {
         throw new Error(`Schema ${ctx}: move stampField "${move.stampField}" must be a number field`);
       }
+      if (move.stampActor && siblings[move.stampActor]?.type !== "string") {
+        throw new Error(`Schema ${ctx}: move stampActor "${move.stampActor}" must be a string field`);
+      }
+      for (const wk of Object.keys(move.where ?? {})) {
+        if (!(wk in siblings)) throw new Error(`Schema ${mCtx}: move where field "${wk}" does not exist`);
+      }
+      validateGuardList(move.preventWhen, schemas, mCtx, "preventWhen");
     }
   }
   if (field.ref) {
@@ -268,7 +317,7 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
     const topFields = schema.fields ?? {};
     assertPartyFieldsExist(schema.write, topFields, `"${docName}"`);
     for (const [name, field] of Object.entries(topFields)) {
-      checkFieldDefinition(docName, `/${name}`, field, topFields, undefined, schemas, rolesSource);
+      checkFieldDefinition(docName, name, `/${name}`, field, topFields, undefined, schemas, rolesSource);
     }
 
     for (const [colName, col] of Object.entries(schema.collections ?? {})) {
@@ -280,15 +329,17 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
         }
       }
       for (const rule of [col.write, col.add, col.remove, col.readItem]) assertPartyFieldsExist(rule, col.fields, colCtx);
+      assertEditableWhenFields(col.removableWhen, col.fields, colCtx, "removableWhen");
       for (const [fName, field] of Object.entries(col.fields)) {
-        checkFieldDefinition(docName, `/${colName}/*/${fName}`, field, col.fields, col.nested, schemas, rolesSource);
+        checkFieldDefinition(docName, fName, `/${colName}/*/${fName}`, field, col.fields, col.nested, schemas, rolesSource);
       }
       for (const [nName, nested] of Object.entries(col.nested ?? {})) {
         if (nested.minItems !== undefined && nested.maxItems !== undefined && nested.minItems > nested.maxItems) {
           throw new Error(`Schema ${colCtx} nested "${nName}": minItems cannot exceed maxItems`);
         }
+        assertEditableWhenFields(nested.editableWhen, col.fields, `${colCtx} nested "${nName}"`, "editableWhen");
         for (const [nfName, nf] of Object.entries(nested.fields)) {
-          checkFieldDefinition(docName, `/${colName}/*/${nName}/*/${nfName}`, nf, nested.fields, undefined, schemas, rolesSource);
+          checkFieldDefinition(docName, nfName, `/${colName}/*/${nName}/*/${nfName}`, nf, nested.fields, undefined, schemas, rolesSource);
         }
       }
       for (const eff of col.effects ?? []) {
@@ -318,21 +369,7 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
           }
         }
       }
-      for (const guard of col.preventRemoveWhen ?? []) {
-        const refSchema = schemas[guard.doc];
-        if (!refSchema) continue;
-        const refCol = refSchema.collections?.[guard.collection];
-        if (!refCol) throw new Error(`Schema ${colCtx}: preventRemoveWhen collection "${guard.doc}/${guard.collection}" not found`);
-        const keySource = guard.forEach ? refCol.nested?.[guard.forEach]?.fields : refCol.fields;
-        if (!keySource || !(guard.keyField in keySource)) {
-          throw new Error(`Schema ${colCtx}: preventRemoveWhen keyField "${guard.keyField}" not found in "${guard.doc}/${guard.collection}"`);
-        }
-        for (const wk of Object.keys(guard.where ?? {})) {
-          if (!(wk in refCol.fields)) {
-            throw new Error(`Schema ${colCtx}: preventRemoveWhen where field "${wk}" not found in "${guard.doc}/${guard.collection}"`);
-          }
-        }
-      }
+      validateGuardList(col.preventRemoveWhen, schemas, colCtx, "preventRemoveWhen");
     }
   }
 }

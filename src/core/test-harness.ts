@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DocPolicies, RolesSource } from "./access.ts";
+import type { AttachmentsOptions } from "./attachments.ts";
 import type { CollectionViewDefinition } from "./collection-views.ts";
+import type { BatchPatchEntry, BatchPatchResultItem } from "./doc-access.ts";
 import type { JsonPatchOperation } from "./json-patch.ts";
+import type { McpExtensionOptions } from "./mcp-ext.ts";
 import type { DocumentSchemas } from "./schema.ts";
-import { createAppServer } from "./server.ts";
+import { createAppServer, type CustomRouteHandler } from "./server.ts";
 import type { DocumentValidator, ViewDefinition } from "./store.ts";
 
 export interface AppHarnessOptions {
@@ -17,6 +20,10 @@ export interface AppHarnessOptions {
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
   rolesSource?: RolesSource;
+  csp?: string;
+  mcp?: McpExtensionOptions;
+  attachments?: boolean | AttachmentsOptions;
+  onRequest?: CustomRouteHandler;
   /** Defaults to `"test-root-token"`. Pass `null` for open mode. */
   rootToken?: string | null;
   html?: HTMLBundle | ((req: Request) => Response | Promise<Response>);
@@ -27,6 +34,7 @@ export interface WsHandle {
   waitFor(pred: (msg: Record<string, unknown>) => boolean, timeoutMs?: number): Promise<Record<string, unknown>>;
   nextPatch(doc?: string, timeoutMs?: number): Promise<Record<string, unknown>>;
   sendPatch(doc: string, patch: JsonPatchOperation[]): void;
+  sendBatchPatch(patches: BatchPatchEntry[]): void;
   close(): void;
 }
 
@@ -46,6 +54,7 @@ export interface PersonaClient {
     result?: Record<string, unknown>;
     error?: { code: number; message: string };
   }>;
+  callTool<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
   listDocs(): Promise<Array<{ name: string; kind: string; rev?: number }>>;
   read<T = unknown>(doc: string): Promise<T>;
   create<T = unknown>(doc: string, data: unknown): Promise<{ doc: string; rev: number; document: T }>;
@@ -59,6 +68,10 @@ export interface PersonaClient {
     patch: JsonPatchOperation[],
     opts?: { expectedRev?: number; dryRun?: boolean },
   ): Promise<{ ok: true; data: { doc: string; rev: number; document: T } } | { ok: false; error: string }>;
+  patchBatch(
+    patches: BatchPatchEntry[],
+    opts?: { dryRun?: boolean },
+  ): Promise<{ dryRun?: boolean; results: BatchPatchResultItem[] }>;
   ssr(path?: string): Promise<{ status: number; html: string }>;
   subscribe(doc: string): Promise<WsHandle>;
   openMcpSse(uris?: string[]): Promise<McpSseHandle>;
@@ -112,6 +125,10 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
     validators: options.validators,
     docPolicies: options.docPolicies,
     rolesSource: options.rolesSource,
+    csp: options.csp,
+    mcp: options.mcp,
+    attachments: options.attachments,
+    onRequest: options.onRequest,
   });
 
   const url = server.url.toString().replace(/\/$/, "");
@@ -146,7 +163,7 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
       };
     };
 
-    const callTool = async (name: string, args: Record<string, unknown>) => {
+    const callTool = async <T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
       const res = await mcp("tools/call", { name, arguments: args });
       if (res.status >= 400 || res.error) {
         throw new Error(res.error?.message ?? `MCP HTTP ${res.status}`);
@@ -154,29 +171,34 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
       const toolResult = res.result as { isError?: boolean; content: Array<{ text: string }> };
       const text = toolResult.content[0]?.text ?? "";
       if (toolResult.isError) throw new Error(text);
-      return JSON.parse(text);
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        return text as T;
+      }
     };
 
     return {
       headers,
       mcp,
+      callTool,
       async listDocs() {
-        const out = (await callTool("list_documents", {})) as { documents: Array<{ name: string; kind: string; rev?: number }> };
+        const out = await callTool<{ documents: Array<{ name: string; kind: string; rev?: number }> }>("list_documents", {});
         return out.documents;
       },
       async read<T = unknown>(doc: string): Promise<T> {
-        return (await callTool("get_document", { doc })) as T;
+        return callTool<T>("get_document", { doc });
       },
       async create<T = unknown>(doc: string, data: unknown) {
-        return (await callTool("create_document", { doc, data })) as { doc: string; rev: number; document: T };
+        return callTool<{ doc: string; rev: number; document: T }>("create_document", { doc, data });
       },
       async patch<T = unknown>(doc: string, patch: JsonPatchOperation[], opts?: { expectedRev?: number; dryRun?: boolean }) {
-        return (await callTool("patch_document", {
+        return callTool<{ doc: string; rev: number; dryRun?: boolean; wouldChange?: boolean; diff?: JsonPatchOperation[]; document: T }>("patch_document", {
           doc,
           patch,
           ...(opts?.expectedRev !== undefined ? { expectedRev: opts.expectedRev } : {}),
           ...(opts?.dryRun ? { dryRun: true } : {}),
-        })) as { doc: string; rev: number; dryRun?: boolean; wouldChange?: boolean; diff?: JsonPatchOperation[]; document: T };
+        });
       },
       async tryPatch<T = unknown>(doc: string, patch: JsonPatchOperation[], opts?: { expectedRev?: number; dryRun?: boolean }) {
         try {
@@ -185,6 +207,12 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
         } catch (error) {
           return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
         }
+      },
+      async patchBatch(patches: BatchPatchEntry[], opts?: { dryRun?: boolean }) {
+        return callTool<{ dryRun?: boolean; results: BatchPatchResultItem[] }>("patch_documents", {
+          patches,
+          ...(opts?.dryRun ? { dryRun: true } : {}),
+        });
       },
       async ssr(path = "/") {
         const target = new URL(path, url);
@@ -233,6 +261,7 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
           nextPatch: (filterDoc?: string, timeoutMs = 2500) =>
             waitFor((m) => m.type === "patch" && (!filterDoc || m.doc === filterDoc), timeoutMs),
           sendPatch: (targetDoc, patch) => ws.send(JSON.stringify({ type: "patch", doc: targetDoc, patch })),
+          sendBatchPatch: (patches) => ws.send(JSON.stringify({ type: "batch-patch", patches })),
           close,
         };
       },

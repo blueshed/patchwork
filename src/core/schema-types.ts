@@ -8,7 +8,8 @@ export type ScalarValue = string | number | boolean;
 export type FieldPredicate =
   | ScalarValue
   | ReadonlyArray<ScalarValue>
-  | { not: ScalarValue | ReadonlyArray<ScalarValue> };
+  | { not: ScalarValue | ReadonlyArray<ScalarValue> }
+  | { present: boolean };
 
 export type WhereFilter = Record<string, FieldPredicate>;
 
@@ -32,8 +33,16 @@ export interface MoveRule {
   from: string | string[];
   to: string;
   by: AccessRule;
+  /** Optional item precondition (evaluated on post-patch item) required for this move. */
+  where?: WhereFilter;
+  /** Refusal message when `where` is not satisfied. */
+  whereMessage?: string;
+  /** Cross-document guards that block this move while matching records exist elsewhere. */
+  preventWhen?: RemoveGuard[];
   /** Optional numeric field stamped with a monotonic counter when this move happens. */
   stampField?: string;
+  /** Optional string field stamped server-side with the acting member's ID when this move happens. */
+  stampActor?: string;
 }
 
 export type EditableWhenRule =
@@ -75,11 +84,11 @@ export interface RemoveGuard {
   collection: string;
   /** Optional nested array field inside each referencing item (e.g. "lines"). */
   forEach?: string;
-  /** Field on the referencing item (or nested row) holding the key of the item being removed. */
-  keyField: string;
+  /** Optional field on the referencing item (or nested row) holding the key of this item. Omit to match any item satisfying `where`. */
+  keyField?: string;
   /** Optional predicate on the referencing outer item (e.g. `{ status: ["open", "making", "ready"] }`). */
   where?: WhereFilter;
-  /** Refusal template supporting `{id}`, `{count}`, and scalar fields on the item being removed. */
+  /** Refusal template supporting `{id}`, `{count}`, and scalar fields on the item being guarded. */
   message?: string;
 }
 
@@ -140,6 +149,8 @@ export interface NestedCollectionSchema {
   minItems?: number;
   maxItems?: number;
   immutable?: boolean | string;
+  /** Conditional editing gate evaluated against the parent item (e.g. lock splits once inked). */
+  editableWhen?: EditableWhenRule;
   description?: string;
 }
 
@@ -152,6 +163,8 @@ export interface CollectionSchema {
   allowMove?: boolean;
   add?: AccessRule;
   remove?: AccessRule;
+  /** Conditional delete gate evaluated against the item being removed (e.g. only draft/pencil items). */
+  removableWhen?: EditableWhenRule;
   /** Refuses removing an item while matching items in another collection still reference it. */
   preventRemoveWhen?: RemoveGuard[];
   readItem?: AccessRule;
@@ -170,7 +183,7 @@ export interface DocumentSchema {
   collections?: Record<string, CollectionSchema>;
   /**
    * Project viewer-specific UI affordances (allowedMoves, canRemove, editableFields, canAdd*)
-   * onto read snapshots. Defaults to true when rules (moves/add/remove/editableWhen/readItem/preventRemoveWhen)
+   * onto read snapshots. Defaults to true when rules (moves/add/remove/editableWhen/removableWhen/readItem/preventRemoveWhen)
    * are declared, false otherwise. Set explicitly to force on or off.
    */
   affordances?: boolean;

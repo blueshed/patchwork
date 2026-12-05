@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { Actor, MembersDocument } from "./auth.ts";
 import type { DocAccess } from "./doc-access.ts";
 import { isRecord } from "./json-patch.ts";
+import type { McpExtensionOptions } from "./mcp-ext.ts";
 import { handleMcpMessage } from "./mcp.ts";
 import { collectPresence, type PresenceSnapshot } from "./presence.ts";
-import { isSameOrigin, readJsonWithLimit, type ProxyConfig } from "./proxy.ts";
+import { isSameOrigin, readJsonWithLimit, resolveEffectiveOrigin, type ProxyConfig } from "./proxy.ts";
 import type { DocumentSchemas } from "./schema.ts";
 import { parseDocTarget, type JsonDocumentStore } from "./store.ts";
 
@@ -262,6 +263,7 @@ export type McpSessionManager = ReturnType<typeof createMcpSessionManager>;
 export interface McpRouteDeps<TSrv> {
   store: JsonDocumentStore;
   schemas?: DocumentSchemas;
+  mcpExt?: McpExtensionOptions;
   rootToken: string | null;
   access: DocAccess;
   sessions: McpSessionManager;
@@ -274,7 +276,7 @@ export interface McpRouteDeps<TSrv> {
 }
 
 export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
-  const { store, schemas, rootToken, access, sessions, proxyConfig, authWithLimit } = deps;
+  const { store, schemas, mcpExt, rootToken, access, sessions, proxyConfig, authWithLimit } = deps;
   return {
     POST: async (req: Request, srv: TSrv): Promise<Response> => {
       if (!isSameOrigin(req, proxyConfig)) {
@@ -323,13 +325,20 @@ export function createMcpRoutes<TSrv>(deps: McpRouteDeps<TSrv>) {
         isInit && !sessions.getSession(reqSessionId, auth.actor)
           ? sessions.createSession(auth.actor)
           : reqSessionId;
+      const roles = await access.resolveRoles(auth.actor);
       const response = await handleMcpMessage(payload, {
         store,
         schemas,
+        actor: auth.actor,
+        roles,
+        hasAuth: Boolean(rootToken || auth.actor?.capability),
+        origin: resolveEffectiveOrigin(req, proxyConfig),
+        mcpExt,
         listDocuments: () => access.listReadableDocs(auth.actor),
         readDocument: (doc) => access.readDocument(auth.actor, doc),
         createDocument: (doc, data) => access.createDocument(auth.actor, doc, data),
         patchDocument: (doc, patch, opts) => access.patchDocument(auth.actor, doc, patch, opts),
+        patchDocuments: (entries, opts) => access.patchDocuments(auth.actor, entries, opts),
         subscribeResource: sessionId ? (uri) => sessions.subscribe(sessionId, uri, auth.actor) : undefined,
         unsubscribeResource: sessionId ? (uri) => sessions.unsubscribe(sessionId, uri, auth.actor) : undefined,
       });

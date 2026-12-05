@@ -8,7 +8,7 @@ import {
   type MembersDocument,
   type PresenceSnapshot,
 } from "./auth.ts";
-import type { DocAccess } from "./doc-access.ts";
+import type { BatchPatchEntry, DocAccess } from "./doc-access.ts";
 import { diffJson, isJsonPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
 import { parseDocTarget, type JsonDocumentStore } from "./store.ts";
 
@@ -55,12 +55,10 @@ export function createWsHub(options: WsHubOptions) {
 
   function enqueueSocket(ws: Bun.ServerWebSocket<WsData>, fn: () => Promise<void> | void): Promise<void> {
     const prev = socketQueues.get(ws) ?? Promise.resolve();
-    const next = prev
-      .catch(() => undefined)
-      .then(async () => {
-        if (!activeSockets.has(ws)) return;
-        await fn();
-      });
+    const next = prev.catch(() => undefined).then(async () => {
+      if (!activeSockets.has(ws)) return;
+      await fn();
+    });
     socketQueues.set(ws, next);
     return next;
   }
@@ -70,11 +68,7 @@ export function createWsHub(options: WsHubOptions) {
   }
 
   function clientHasCurrentRev(parsed: Record<string, unknown>, currentRev: number): boolean {
-    return (
-      typeof parsed.rev === "number" &&
-      parsed.rev === currentRev &&
-      parsed.epoch === serverEpoch
-    );
+    return typeof parsed.rev === "number" && parsed.rev === currentRev && parsed.epoch === serverEpoch;
   }
 
   async function syncMembersForSocket(ws: Bun.ServerWebSocket<WsData>): Promise<void> {
@@ -93,9 +87,7 @@ export function createWsHub(options: WsHubOptions) {
       ? diffJson(ws.data.lastMembersView, nextView)
       : [{ op: "replace" as const, path: "", value: nextView }];
     ws.data.lastMembersView = nextView;
-    if (delta.length > 0 && activeSockets.has(ws)) {
-      sendPatch(ws, MEMBERS_DOC, membersViewRev, delta);
-    }
+    if (delta.length > 0 && activeSockets.has(ws)) sendPatch(ws, MEMBERS_DOC, membersViewRev, delta);
   }
 
   function broadcastMembersView(): void {
@@ -122,9 +114,7 @@ export function createWsHub(options: WsHubOptions) {
           ? diffJson(entry.lastValue, nextVal)
           : [{ op: "replace" as const, path: "", value: nextVal }];
       entry.lastValue = nextVal;
-      if (delta.length > 0) {
-        sendPatch(ws, target, rev, delta);
-      }
+      if (delta.length > 0) sendPatch(ws, target, rev, delta);
     } catch (error) {
       ws.data.projectedDocs.delete(target);
       if (activeSockets.has(ws)) {
@@ -133,19 +123,10 @@ export function createWsHub(options: WsHubOptions) {
     }
   }
 
-  function scheduleProjectedSync(
-    ws: Bun.ServerWebSocket<WsData>,
-    target: string,
-    entry: ProjectedEntry,
-  ): void {
+  function scheduleProjectedSync(ws: Bun.ServerWebSocket<WsData>, target: string, entry: ProjectedEntry): void {
     void enqueueSocket(ws, () => syncProjectedEntryNow(ws, target, entry));
   }
 
-  /**
-   * Re-checks all active subscriptions after a role or membership change:
-   * - Revokes and unsubscribes any doc/view the socket can no longer read.
-   * - Pushes fresh per-socket deltas for projected docs whose rows or affordances changed.
-   */
   function revalidateSubscriptionsOnRoleChange(): void {
     for (const ws of [...activeSockets]) {
       void enqueueSocket(ws, async () => {
@@ -226,10 +207,35 @@ export function createWsHub(options: WsHubOptions) {
     }
   }
 
-  async function message(
-    ws: Bun.ServerWebSocket<WsData>,
-    raw: string | Buffer<ArrayBuffer>,
-  ): Promise<void> {
+  async function handleBatchPatch(ws: Bun.ServerWebSocket<WsData>, rawPatches: unknown): Promise<void> {
+    if (!Array.isArray(rawPatches) || rawPatches.length === 0) {
+      sendError(ws, 'Expected non-empty "patches" array for batch-patch');
+      return;
+    }
+    const entries: BatchPatchEntry[] = [];
+    for (const item of rawPatches) {
+      if (!isRecord(item) || typeof item.doc !== "string" || !item.doc || !isJsonPatch(item.patch)) {
+        sendError(ws, 'Each batch-patch entry requires { doc, patch }');
+        return;
+      }
+      const expectedRev =
+        typeof item.expectedRev === "number" && Number.isInteger(item.expectedRev) && item.expectedRev >= 1
+          ? item.expectedRev
+          : undefined;
+      entries.push({ doc: item.doc, patch: item.patch, expectedRev });
+    }
+    try {
+      if (ws.data.actor?.capability && !(await access.isCapabilityStillValid(ws.data.actor))) {
+        revokeSocket(ws, "This access link is no longer valid.");
+        return;
+      }
+      await access.patchDocuments(ws.data.actor, entries);
+    } catch (error) {
+      sendError(ws, error instanceof Error ? error.message : "Failed to apply batch patch");
+    }
+  }
+
+  async function message(ws: Bun.ServerWebSocket<WsData>, raw: string | Buffer<ArrayBuffer>): Promise<void> {
     const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
     let parsed: unknown;
     try {
@@ -243,9 +249,13 @@ export function createWsHub(options: WsHubOptions) {
       ws.send(JSON.stringify({ type: "pong" }));
       return;
     }
+    if (isRecord(parsed) && parsed.type === "batch-patch") {
+      await handleBatchPatch(ws, parsed.patches);
+      return;
+    }
 
     if (!isRecord(parsed) || typeof parsed.type !== "string" || typeof parsed.doc !== "string" || !parsed.doc) {
-      sendError(ws, 'Expected { type: "subscribe" | "unsubscribe" | "patch", doc }');
+      sendError(ws, 'Expected { type: "subscribe" | "unsubscribe" | "patch" | "batch-patch", doc }');
       return;
     }
 
@@ -256,19 +266,15 @@ export function createWsHub(options: WsHubOptions) {
         await enqueueSocket(ws, async () => {
           try {
             const target = parseDocTarget(doc);
-            const alreadySub = isMembersDoc(target.name) ? ws.data.subscribedMembers : ws.data.sharedDocs.has(doc) || ws.data.projectedDocs.has(doc);
+            const alreadySub = isMembersDoc(target.name)
+              ? ws.data.subscribedMembers
+              : ws.data.sharedDocs.has(doc) || ws.data.projectedDocs.has(doc);
             const subCount = ws.data.sharedDocs.size + ws.data.projectedDocs.size + (ws.data.subscribedMembers ? 1 : 0);
             if (!alreadySub && subCount >= 64) { sendError(ws, "Too many subscriptions", doc); return; }
             if (isMembersDoc(target.name)) {
               if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
               const currentRev = membersViewRev;
-              const projected = projectMembersForActor(
-                await getMembersDoc(),
-                ws.data.actor,
-                rootToken,
-                sealKey,
-                getPresence(),
-              );
+              const projected = projectMembersForActor(await getMembersDoc(), ws.data.actor, rootToken, sealKey, getPresence());
               if (!activeSockets.has(ws)) return;
               ws.data.subscribedMembers = true;
               ws.data.lastMembersView = projected;
@@ -370,12 +376,8 @@ export function createWsHub(options: WsHubOptions) {
         }
       }
 
-      if (access.rolesSource && doc === access.rolesSource.doc) {
-        revalidateSubscriptionsOnRoleChange();
-      }
-      if (access.isCapabilityDoc(doc)) {
-        revalidateCapabilitySockets(doc);
-      }
+      if (access.rolesSource && doc === access.rolesSource.doc) revalidateSubscriptionsOnRoleChange();
+      if (access.isCapabilityDoc(doc)) revalidateCapabilitySockets(doc);
     });
   }
 

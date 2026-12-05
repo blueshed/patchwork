@@ -13,6 +13,19 @@ const UNSAFE_ATTR_NAMES = new Set([
   "formaction",
   "is",
 ]);
+/** Common safe single-word fields starting with "on" that are NOT HTML event handlers. */
+const SAFE_ON_ATTRS = new Set([
+  "online",
+  "once",
+  "one",
+  "only",
+  "ongoing",
+  "onset",
+  "onto",
+  "onward",
+  "onwards",
+  "onboarding",
+]);
 
 export interface DomElementLike {
   readonly tagName: string;
@@ -44,7 +57,9 @@ export function isValidAttrName(name: string): boolean {
 export function isSafeAttrName(name: string): boolean {
   if (!VALID_ATTR_RE.test(name)) return false;
   const lower = name.toLowerCase();
-  if (lower.startsWith("on")) return false;
+  if (lower.startsWith("on") && !lower.includes("-") && !SAFE_ON_ATTRS.has(lower)) {
+    return false;
+  }
   if (UNSAFE_ATTR_NAMES.has(lower)) return false;
   return true;
 }

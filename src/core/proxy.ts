@@ -116,17 +116,22 @@ export async function readJsonWithLimit(
   }
 }
 
-const DEFAULT_HTML_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'";
+export const DEFAULT_HTML_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' data: ws: wss:; frame-ancestors 'none'; base-uri 'self'";
 
-export function withSecurityHeaders(res: Response, secure: boolean, isHtml = false): Response {
+export function withSecurityHeaders(
+  res: Response,
+  secure: boolean,
+  isHtml = false,
+  csp?: string,
+): Response {
   const headers = new Headers(res.headers);
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", "DENY");
   headers.set("referrer-policy", "no-referrer");
   if (secure) headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
   if (isHtml && !headers.has("content-security-policy")) {
-    headers.set("content-security-policy", DEFAULT_HTML_CSP);
+    headers.set("content-security-policy", csp ?? DEFAULT_HTML_CSP);
   }
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }

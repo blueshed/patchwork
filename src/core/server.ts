@@ -1,8 +1,8 @@
 import type { HTMLBundle } from "bun";
-import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { DocPolicies, RolesSource } from "./access.ts";
 import { ACTIVITY_DOC, createActivityLog, type ActivityEntry } from "./activity.ts";
+import { createAttachmentRoutes, createAttachmentsManager, type AttachmentsOptions } from "./attachments.ts";
 import {
   createInitialMembersDoc,
   extractRequestToken,
@@ -15,18 +15,17 @@ import {
 } from "./auth.ts";
 import { createAuthRoutes, UNAUTHENTICATED_NOTE } from "./auth-routes.ts";
 import { parseDocRef } from "./client/dom-patch.ts";
-import {
-  createCollectionView,
-  validateCollectionViews,
-  type CollectionViewDefinition,
-} from "./collection-views.ts";
+import { createCollectionView, validateCollectionViews, type CollectionViewDefinition } from "./collection-views.ts";
 import { createDocAccess, extractCapabilityCode } from "./doc-access.ts";
 import { isRecord, VALID_DOC_NAME } from "./json-patch.ts";
+import { mergeMcpExtensions, type McpExtensionOptions } from "./mcp-ext.ts";
 import { createMcpRoutes, createMcpSessionManager } from "./mcp-sessions.ts";
 import {
   assertProductionAuthConfig,
   createShellLoader,
   registerServerDrain,
+  resolveRootToken,
+  seedMissingDocuments,
   type HtmlShellSource,
 } from "./ops.ts";
 import { mergePresence } from "./presence.ts";
@@ -34,28 +33,34 @@ import {
   isSameOrigin,
   isSecureRequest,
   resolveClientIp,
+  resolveEffectiveOrigin,
   resolvePublicOrigin,
   resolveTrustProxy,
   withSecurityHeaders,
   type ProxyConfig,
 } from "./proxy.ts";
 import { createRateLimiter } from "./rate-limit.ts";
-import {
-  policiesFromSchemas,
-  validateSchemas,
-  validatorFromSchema,
-  type DocumentSchemas,
-} from "./schema.ts";
+import { policiesFromSchemas, validateSchemas, validatorFromSchema, type DocumentSchemas } from "./schema.ts";
 import { renderDocumentsHtml, renderNotePage } from "./ssr.ts";
-import {
-  JsonDocumentStore,
-  parseDocTarget,
-  type DocumentValidator,
-  type ViewDefinition,
-} from "./store.ts";
+import { JsonDocumentStore, parseDocTarget, type DocumentValidator, type ViewDefinition } from "./store.ts";
 import { createWsHub, type ProjectedEntry, type WsData } from "./ws-hub.ts";
 
 export type { ActivityEntry } from "./activity.ts";
+export { resolveRootToken };
+
+export interface CustomRouteContext {
+  store: JsonDocumentStore;
+  dataDir: string;
+  sealKey: Buffer | null;
+  origin: string;
+  authenticate: () => Promise<Actor | null>;
+  resolveRoles: (actor: Actor | null) => Promise<Set<string>>;
+}
+
+export type CustomRouteHandler = (
+  req: Request,
+  ctx: CustomRouteContext,
+) => Response | null | undefined | Promise<Response | null | undefined>;
 
 export interface AppServerOptions {
   html: HtmlShellSource;
@@ -63,25 +68,25 @@ export interface AppServerOptions {
   hostname?: string;
   development?: boolean;
   dataDir?: string;
-  /** Optional seed directory copied into dataDir for missing *.json docs (excluding members.json). */
   seedDir?: string | null;
   views?: ViewDefinition[];
-  /** Declarative collection views & rollups that inherit source schema access rules. */
   collectionViews?: CollectionViewDefinition[];
   schemas?: DocumentSchemas;
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
-  /** Optional document/collection providing live role assignments for `{ role }` rules. */
   rolesSource?: RolesSource;
-  /** Non-empty string enables link auth; null/empty/unset runs open (blocked in prod unless allowOpenInProduction). */
+  /** Custom Content-Security-Policy header for HTML responses (overrides `DEFAULT_HTML_CSP`). */
+  csp?: string;
+  /** App-defined MCP instructions, `patchwork://guide` appendix, custom prompts, and custom tools. */
+  mcp?: McpExtensionOptions;
+  /** Enables first-class binary attachments (`request_upload_url`, `PUT /uploads/:token`, `POST /uploads`, `GET /files/:id`). */
+  attachments?: boolean | AttachmentsOptions;
+  /** Optional fallback HTTP handler for custom app routes sharing Patchwork auth and `sealKey`. */
+  onRequest?: CustomRouteHandler;
   rootToken?: string | null;
-  /** Independent key for sealing invite/agent links (falls back to SEAL_KEY env, then ROOT_TOKEN). */
   sealKey?: string | Buffer | null;
-  /** Permit running without ROOT_TOKEN when NODE_ENV=production (or set PATCHWORK_ALLOW_OPEN=1). */
   allowOpenInProduction?: boolean;
-  /** Trust X-Forwarded-* headers from a reverse proxy (or set TRUST_PROXY=1). */
   trustProxy?: boolean;
-  /** Canonical public origin e.g. https://app.example.com (or set PUBLIC_ORIGIN). */
   publicOrigin?: string | null;
   maxAuthFailuresPerMinute?: number;
   maxRateLimitEntries?: number;
@@ -90,29 +95,11 @@ export interface AppServerOptions {
   wsIdleTimeout?: number;
 }
 
-export function resolveRootToken(
-  options: Pick<AppServerOptions, "rootToken"> = {},
-): string | null {
-  const raw = options.rootToken !== undefined ? options.rootToken : (process.env.ROOT_TOKEN ?? null);
-  return raw && raw.trim() ? raw.trim() : null;
-}
-
-function seedMissingDocuments(seedDir: string, targetDir: string): void {
-  if (!existsSync(seedDir)) return;
-  mkdirSync(targetDir, { recursive: true });
-  for (const entry of readdirSync(seedDir)) {
-    if (!entry.endsWith(".json") || isMembersDoc(entry.slice(0, -5))) continue;
-    const dest = join(targetDir, entry);
-    if (!existsSync(dest)) copyFileSync(join(seedDir, entry), dest);
-  }
-}
-
 export function createAppServer(options: AppServerOptions) {
   const development = options.development ?? process.env.NODE_ENV !== "production";
   const defaultDataDir = resolve(process.cwd(), "data");
   const explicitDataDir = options.dataDir !== undefined;
-  const dataDir =
-    options.dataDir ?? (process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : defaultDataDir);
+  const dataDir = options.dataDir ?? (process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : defaultDataDir);
   const seedDir =
     options.seedDir !== undefined
       ? options.seedDir
@@ -133,11 +120,7 @@ export function createAppServer(options: AppServerOptions) {
   if (schemas) validateSchemas(schemas, options.rolesSource);
   if (options.collectionViews?.length) validateCollectionViews(options.collectionViews, schemas);
   const docPolicies = schemas ? policiesFromSchemas(schemas, options.docPolicies) : options.docPolicies;
-  const rateLimiter = createRateLimiter(
-    options.maxAuthFailuresPerMinute ?? 20,
-    60_000,
-    options.maxRateLimitEntries,
-  );
+  const rateLimiter = createRateLimiter(options.maxAuthFailuresPerMinute ?? 20, 60_000, options.maxRateLimitEntries);
   const shellLoader = createShellLoader(options.html, development);
   let canViewActivity = (_entry: ActivityEntry, _actor: Actor | null, _roles?: ReadonlySet<string>) => true;
   const activityLog = createActivityLog(dataDir, { canViewEntry: (e, a, r) => canViewActivity(e, a, r) });
@@ -167,48 +150,36 @@ export function createAppServer(options: AppServerOptions) {
     try {
       return await store.get<MembersDocument>(MEMBERS_DOC);
     } catch {
-      try {
-        return await store.create<MembersDocument>(MEMBERS_DOC, createInitialMembersDoc());
-      } catch {
-        return await store.get<MembersDocument>(MEMBERS_DOC);
-      }
+      try { return await store.create<MembersDocument>(MEMBERS_DOC, createInitialMembersDoc()); }
+      catch { return await store.get<MembersDocument>(MEMBERS_DOC); }
     }
   }
 
-  let getPresence: () => PresenceSnapshot = () => ({
-    memberSessions: new Map(),
-    agentSessions: new Map(),
-  });
-
+  let getPresence: () => PresenceSnapshot = () => ({ memberSessions: new Map(), agentSessions: new Map() });
   const docAccess = createDocAccess({
-    store,
-    rootToken,
-    sealKey,
-    docPolicies,
-    schemas,
-    rolesSource: options.rolesSource,
-    getMembersDoc,
-    collectPresence: () => getPresence(),
-    recordActivity,
+    store, rootToken, sealKey, docPolicies, schemas, rolesSource: options.rolesSource,
+    getMembersDoc, collectPresence: () => getPresence(), recordActivity,
   });
 
-  canViewActivity = (entry, actor, roles) => Boolean(actor && (isMembersDoc(entry.doc) ? actor.isBdfl && !actor.isAgent : docAccess.canRead(actor, entry.doc, null, roles)));
+  canViewActivity = (entry, actor, roles) =>
+    Boolean(actor && (isMembersDoc(entry.doc) ? actor.isBdfl && !actor.isAgent : docAccess.canRead(actor, entry.doc, null, roles)));
   const wsHub = createWsHub({ store, rootToken, sealKey, getMembersDoc, access: docAccess, getPresence: () => getPresence() });
   const mcpSessions = createMcpSessionManager({
-    store,
-    rootToken,
-    getMembersDoc,
-    access: docAccess,
-    onPresenceChange: () => wsHub.broadcastMembersPresence(),
+    store, rootToken, getMembersDoc, access: docAccess, onPresenceChange: () => wsHub.broadcastMembersPresence(),
   });
   getPresence = () => mergePresence(wsHub.collectPresence(), mcpSessions.collectPresence());
 
+  const attachments = options.attachments
+    ? createAttachmentsManager({
+        dataDir, rootToken, sealKey,
+        options: options.attachments === true ? {} : options.attachments,
+        recordActivity,
+      })
+    : null;
+  const mcpExt = mergeMcpExtensions(attachments ? { tools: [attachments.mcpTool] } : undefined, options.mcp);
+
   const authRoutes = createAuthRoutes({
-    rootToken,
-    sealKey,
-    store,
-    rateLimiter,
-    proxyConfig,
+    rootToken, sealKey, store, rateLimiter, proxyConfig,
     revokedNoteTtlMs: options.revokedNoteTtlMs,
     getMembersDoc,
     authenticateRequest: docAccess.authenticateRequest,
@@ -238,14 +209,13 @@ export function createAppServer(options: AppServerOptions) {
   }
 
   const mcpRoutes = createMcpRoutes<IpSource>({
-    store,
-    schemas,
-    rootToken,
-    access: docAccess,
-    sessions: mcpSessions,
-    proxyConfig,
-    authWithLimit,
+    store, schemas, mcpExt, rootToken, access: docAccess, sessions: mcpSessions, proxyConfig, authWithLimit,
   });
+  const attachmentRoutes = attachments
+    ? createAttachmentRoutes<IpSource>({
+        attachments, rootToken, proxyConfig, resolveRoles: docAccess.resolveRoles, authWithLimit,
+      })
+    : {};
 
   async function renderPage(req: Request, srv: { url: URL } & IpSource, rootDoc: string): Promise<Response> {
     const capCode = extractCapabilityCode(req);
@@ -272,12 +242,8 @@ export function createAppServer(options: AppServerOptions) {
       }),
     );
 
-    if (rootDoc !== "workspace" && !(rootDoc in docs)) {
-      return renderNotePage(`Page "${rootDoc}" not found.`, 404);
-    }
-    if ("workspace" in docs) {
-      docs.workspace = docAccess.filterWorkspaceDoc(docs.workspace, actor, membersDoc, roles);
-    }
+    if (rootDoc !== "workspace" && !(rootDoc in docs)) return renderNotePage(`Page "${rootDoc}" not found.`, 404);
+    if ("workspace" in docs) docs.workspace = docAccess.filterWorkspaceDoc(docs.workspace, actor, membersDoc, roles);
 
     for (const value of Object.values(docs)) {
       if (!isRecord(value)) continue;
@@ -305,7 +271,7 @@ export function createAppServer(options: AppServerOptions) {
       rootDoc,
       wsHub.getServerEpoch(),
     );
-    return withSecurityHeaders(htmlRes, isSecureRequest(req, proxyConfig), true);
+    return withSecurityHeaders(htmlRes, isSecureRequest(req, proxyConfig), true, options.csp);
   }
 
   const port = options.port !== undefined ? options.port : process.env.PORT ? Number(process.env.PORT) : undefined;
@@ -326,7 +292,10 @@ export function createAppServer(options: AppServerOptions) {
       },
       "/auth/logout": { POST: (req) => authRoutes.logout(req) },
       "/auth/action": { POST: (req, srv) => authRoutes.action(req, clientIp(req, srv)) },
-      "/auth/:token": { GET: async (req, srv) => withSecurityHeaders(await authRoutes.token(req, req.params.token, clientIp(req, srv)), isSecureRequest(req, proxyConfig), true) },
+      "/auth/:token": {
+        GET: async (req, srv) =>
+          withSecurityHeaders(await authRoutes.token(req, req.params.token, clientIp(req, srv)), isSecureRequest(req, proxyConfig), true, options.csp),
+      },
       "/": (req, srv) => renderPage(req, srv, "workspace"),
       "/p/:page": (req, srv) => {
         const page = req.params.page;
@@ -334,28 +303,38 @@ export function createAppServer(options: AppServerOptions) {
         return renderPage(req, srv, page);
       },
       "/mcp": mcpRoutes,
+      ...attachmentRoutes,
       "/ws": async (req, srv) => {
-        if (!isSameOrigin(req, proxyConfig)) {
-          return new Response("Cross-origin WebSocket blocked", { status: 403 });
-        }
+        if (!isSameOrigin(req, proxyConfig)) return new Response("Cross-origin WebSocket blocked", { status: 403 });
         const auth = await authWithLimit(req, srv, Boolean(rootToken));
         if (auth.limited) return new Response("Too many invalid authentication attempts", { status: 429 });
         if (rootToken && !auth.actor) return new Response("Authentication required", { status: 401 });
-        if (
-          srv.upgrade(req, {
-            data: {
-              actor: auth.actor,
-              subscribedMembers: false,
-              sharedDocs: new Set<string>(),
-              projectedDocs: new Map<string, ProjectedEntry>(),
-            },
-          })
-        ) {
-          return undefined;
-        }
-        return new Response("Expected WebSocket upgrade", { status: 426 });
+        const upgraded = srv.upgrade(req, {
+          data: {
+            actor: auth.actor,
+            subscribedMembers: false,
+            sharedDocs: new Set<string>(),
+            projectedDocs: new Map<string, ProjectedEntry>(),
+          },
+        });
+        return upgraded ? undefined : new Response("Expected WebSocket upgrade", { status: 426 });
       },
     },
+    ...(options.onRequest
+      ? {
+          async fetch(req: Request, srv: IpSource) {
+            const res = await options.onRequest!(req, {
+              store,
+              dataDir,
+              sealKey,
+              origin: resolveEffectiveOrigin(req, proxyConfig),
+              authenticate: async () => (await authWithLimit(req, srv, false)).actor,
+              resolveRoles: docAccess.resolveRoles,
+            });
+            return res ?? new Response("Not found", { status: 404 });
+          },
+        }
+      : {}),
     websocket: {
       data: {} as WsData,
       sendPings: true,
