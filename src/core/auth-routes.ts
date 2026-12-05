@@ -6,6 +6,7 @@ import {
   MEMBERS_DOC,
   parseGroupAction,
   resolveActor,
+  type AccessContext,
   type Actor,
   type GroupAction,
   type MembersDocument,
@@ -43,6 +44,7 @@ export interface AuthRoutesDeps {
   revokedNoteTtlMs?: number;
   getMembersDoc: () => Promise<MembersDocument>;
   authenticateRequest: (req: Request) => Promise<Actor | null>;
+  resolveInviteContext?: (actor: Actor | null) => Promise<AccessContext | undefined>;
   enqueueMembersOp: <T>(fn: () => Promise<T>) => Promise<T>;
   closeRevokedSockets: (revocation: {
     memberId?: string;
@@ -62,6 +64,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
     revokedNoteTtlMs,
     getMembersDoc,
     authenticateRequest,
+    resolveInviteContext,
     enqueueMembersOp,
     closeRevokedSockets,
     recordActivity,
@@ -119,9 +122,10 @@ export function createAuthRoutes(deps: AuthRoutesDeps) {
       }
 
       try {
+        const actionCtx = action.kind === "invite" ? await resolveInviteContext?.(actor) : undefined;
         const result = await enqueueMembersOp(async () => {
           const current = await getMembersDoc();
-          const applied = applyGroupAction(actor, current, action, sealKey);
+          const applied = applyGroupAction(actor, current, action, sealKey, actionCtx);
           const patch = diffJson(current, applied.next);
           if (patch.length > 0) await store.patch(MEMBERS_DOC, patch);
           if (applied.revokeSockets) closeRevokedSockets(applied.revokeSockets);

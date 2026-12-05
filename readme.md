@@ -9,8 +9,8 @@ Build small, live multiplayer web apps with plain JSON files and native Web Comp
 - **No React, no build config, no database setup.** Your data lives in `data/*.json`.
 - **Live for everyone.** When one person clicks a checkbox, every open browser tab updates right away.
 - **Built for AI agents too.** Claude, Cursor, or any MCP client can read and edit the same live documents — with app-specific skills, prompts, tools, and signed file uploads.
-- **Rules in one place.** Declare fields, roles, human-only approvals, state transitions, server-filled values, cross-document references, remove/move guards, and stock/balance effects once — enforced across SSR, WebSockets, and MCP.
-- **Private when you want it.** Leave it open for quick demos, or set one secret (`ROOT_TOKEN`) to turn on passwordless invite links, strict roles, and single-item capability links.
+- **Rules in one place.** Declare fields, roles, per-workspace `{ scope }` multi-tenancy, human-only approvals, state transitions, server-filled values, same-scope cross-document references, remove/move guards, and stock/balance effects once — enforced across SSR, WebSockets, and MCP.
+- **Private when you want it.** Leave it open for quick demos, or set one secret (`ROOT_TOKEN`) to turn on passwordless invite links, strict roles, circle-scoped member directories, and single-item capability links.
 
 ## Try It in 30 Seconds
 
@@ -29,7 +29,7 @@ cd my-app
 bun run dev
 ```
 
-New apps depend on `patchwork` pinned to the current release tag (`github:blueshed/patchwork#v0.17.0`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and upgrades cleanly on your schedule.
+New apps depend on `patchwork` pinned to the current release tag (`github:blueshed/patchwork#v0.18.0`) — no copied `src/core/` folder — so your app only holds `data/`, `src/server.ts`, and `src/app/`, and upgrades cleanly on your schedule.
 
 ### Run With Docker
 
@@ -68,7 +68,7 @@ Every edit — from a browser click or an AI agent — follows the same short pa
 - **HTML holds the live state.** The server writes your JSON directly onto HTML attributes and slotted child elements. You can inspect live app state in browser DevTools.
 - **Web Components only draw the UI.** Each component uses a small HTML `<template>` and updates when its attributes or slotted children change.
 - **Items use stable IDs.** Collection items are keyed by `id` (not array positions), so two people can tick, add, and reorder items at the same time without stepping on each other.
-- **One schema rules everything.** Each document declares its fields, collections, server-filled values (`sequence`, `secret`, `actor`, `copy`, `product`, `sum`), state transitions (`moves` with `where`, `preventWhen`, `stampField`, `stampActor`), immutability (`immutable`, `editableWhen`, `removableWhen`, `nested.editableWhen`), cross-document references (`ref` with optional `where`), member role checks (`hasRole`), remove guards (`preventRemoveWhen`), and atomic cross-document effects (`NumericEffect`). Unknown fields, broken references, and illegal moves are refused before anything is saved.
+- **One schema rules everything.** Each document declares its fields, collections, server-filled values (`sequence`, `secret`, `actor`, `copy`, `product`, `sum`), state transitions (`moves` with `where`, `preventWhen`, `stampField`, `stampActor`), immutability (`immutable`, `editableWhen`, `removableWhen`, `nested.editableWhen`), cross-document references (`ref` with optional `where`, `sameField`, and `matchFields`), member role checks (`hasRole`), remove guards (`preventRemoveWhen`), and atomic cross-document effects (`NumericEffect`). Unknown fields, broken references, and illegal moves are refused before anything is saved.
 - **UI buttons stay in sync with rules.** For rule-bearing documents, the server automatically projects viewer-specific affordances (`allowedMoves`, `canRemove`, `editableFields`, `canAdd*`) onto Light DOM attributes — never saved to disk — and re-syncs live when referencing documents change.
 - **Safe by default.** Event handler attributes (`onclick`, `onload`, etc.), `style`, `srcdoc`, and unsafe tags are refused across WebSockets, MCP, and server HTML rendering (while ordinary fields like `online`, `onHold`, and `oneOff` work cleanly).
 
@@ -87,7 +87,7 @@ To add a new feature:
 
 ---
 
-## Private Spaces, Roles & Capability Links
+## Private Spaces, Multi-Tenant Scopes, Roles & Capability Links
 
 By default (`ROOT_TOKEN` unset), anyone who can reach the server can use the app.
 
@@ -100,11 +100,12 @@ ROOT_TOKEN=your-secret-root-token bun run dev
 Then open the clickable `/auth/<token>` URL printed in dev mode (`http://localhost:3000/auth/your-secret-root-token`).
 
 - **No passwords.** Opening a personal link sets a year-long `HttpOnly` cookie and redirects to `/`.
-- **Invite by name.** Click the Members button (`<members-card>` or `<members-card inline>`) to invite friends, see who is online right now, replace lost links, or make someone read-only with a reason.
-- **Strict roles, parties & human-only approvals.** Point `rolesSource` at any document (like `staff.json`) and use `{ role: "kitchen" }`, `{ role: "bookkeeper", humanOnly: true }`, `{ party: "supplier" }`, `"human"`, `"bdfl"`, `"all"`, `"public"`, `{ any: [...] }`, or `{ all: [...] }` in schemas and views. Role and party rules are strictly checked — even the BDFL cannot silently bypass someone else's role or party rule, and AI agents cannot bypass `"human"` / `humanOnly` approvals.
-- **Live permission changes.** Removing a member's role immediately revokes their open WebSocket subscriptions (`revoked-doc`) and updates their projected affordances live. Workspace cards and MCP tool/document/prompt listings also hide anything the caller cannot access.
+- **Invite by name.** Click the Members button (`<members-card>` or `<members-card inline>`) to invite friends, see who is online right now, replace lost links, or make someone read-only with a reason. Gate invites to specific roles with `inviteRule` (e.g. `{ any: ["bdfl", { role: "host" }] }`).
+- **Strict roles, parties, scopes & human-only approvals.** Point `rolesSource` at any document (like `staff.json`) and use `{ role: "kitchen" }`, `{ role: "bookkeeper", humanOnly: true }`, `{ party: "supplier" }`, `{ scope: { doc: "book-members", collection: "items", scopeField: "bookId", memberField: "memberId", roles: ["owner"], humanOnly: true } }`, `"human"`, `"bdfl"`, `"all"`, `"public"`, `{ any: [...] }`, or `{ all: [...] }` in schemas, views, and attachments. Role, party, and scope rules are strictly checked — even the BDFL cannot silently bypass someone else's book/workspace, and AI agents cannot bypass `"human"` / `humanOnly` approvals.
+- **Circle-scoped member directory & projected views.** Set `membersVisibility: "circle"` on `createAppServer` so tenants only see themselves, their inviter, their invitees, and people who share a `{ scope }` with them (filtering `<members-card>`, online presence counts, and scoped `activity`). Set `projectInputs: true` on any derived `ViewDefinition` so its `deps` are automatically projected per viewer and pushed live over `/ws` and MCP SSE when scope memberships change.
+- **Live permission changes.** Removing a member's role or scope membership immediately updates their open WebSocket subscriptions (`revoked-doc` / live row diffs), MCP SSE views, and `<members-card>` circle. Workspace cards and MCP tool/document/prompt listings also hide anything the caller cannot access.
 - **Single-item capability links.** Mark a secret field with `capabilityField` (e.g. an order's random `code`) so a visitor with `?code=<secret>` or `x-capability-code` can view and act (`"holder"`) on that one item over HTTP and WebSocket — without seeing anything else.
-- **Agent links.** Each member can create up to 10 labelled links for AI agents. Agent links inherit that member's roles and read/write permissions (except `"human"` / `humanOnly` rules), cannot change group membership, and can be revoked anytime.
+- **Agent links.** Each member can create up to 10 labelled links for AI agents. Agent links inherit that member's roles, scopes, and read/write permissions (except `"human"` / `humanOnly` rules), cannot change group membership, and can be revoked anytime.
 - **Secrets stay safe.** `ROOT_TOKEN` is never saved to disk. Member and agent links are stored in `data/members.json` (gitignored) as SHA-256 hashes plus encrypted copies that only the right viewer can see.
 
 ---
@@ -127,10 +128,10 @@ Then open the clickable `/auth/<token>` URL printed in dev mode (`http://localho
 
 | Import | Contents |
 | --- | --- |
-| `patchwork` | `createAppServer`, `createCollectionView`, `loadMarkdownSkill`, `DEFAULT_HTML_CSP`, `installGracefulShutdown`, `drainServer`, `JsonDocumentStore`, schema & rule engine, attachments, proxy/rate-limit, MCP, SSR |
+| `patchwork` | `createAppServer`, `createCollectionView`, `loadMarkdownSkill`, `DEFAULT_HTML_CSP`, `installGracefulShutdown`, `drainServer`, `JsonDocumentStore`, schema/rule/scope engine, attachments, proxy/rate-limit, MCP, SSR |
 | `patchwork/client` | `observeDomDocuments`, `createDomSyncClient`, `emitDocPatch`, `readAffordances`, `getItemKey`, `htmlTemplate`, `registerLucideIcons`, `applyPatchToElement` |
 | `patchwork/client/icons` | Core Lucide icons + `addLucideIcons` / `registerLucideIcons(extraIcons)` |
-| `patchwork/client/members-card` | Registers the `<members-card>` Web Component (`inline` attribute & `::part(trigger)`) |
+| `patchwork/client/members-card` | Registers the `<members-card>` Web Component (`inline` / `data-inline` attribute & `::part(trigger)`) |
 | `patchwork/mcp` / `patchwork-mcp` | MCP Streamable HTTP + SSE handler and stdio CLI (`--url`, `--token`, `--code`, `--doctor`) |
 | `patchwork/test` | Story test harness (`createAppHarness` with `asBdfl`, `invite`, `asAgent`, `asHolder`, `patchBatch`, `callTool`, `openMcpSse`) |
 
@@ -142,12 +143,12 @@ Then open the clickable `/auth/<token>` URL printed in dev mode (`http://localho
 | `GET /p/:page` | Server-rendered page for any other document or view (supports `?code=` capability links) |
 | `GET /ws` | Single multiplexed WebSocket per tab (subscribe, unsubscribe, patch, batch-patch, ping/pong, `?code=`) |
 | `POST / GET / DELETE /mcp` | Streamable HTTP + live SSE MCP server (`list_documents`, `get_document`, `create_document`, `patch_document`, `patch_documents`, app custom tools/prompts, `resources/templates/list`, `resources/subscribe`) |
-| `PUT /uploads/:token` | Single-use HMAC-sealed binary upload minted by `request_upload_url` (when `attachments` is enabled) |
-| `POST /uploads` | Authenticated browser upload (multipart or raw) with MIME allowlist & size cap (when `attachments` is enabled) |
-| `GET /files/:id` | Authenticated attachment download with `X-Content-Type-Options: nosniff` (when `attachments` is enabled) |
+| `PUT /uploads/:token` | Single-use HMAC-sealed binary upload minted by `request_upload_url` (supports `scope`, when `attachments` is enabled) |
+| `POST /uploads` | Authenticated browser upload (multipart or raw, optional `scope`) with MIME allowlist & size cap (when `attachments` is enabled) |
+| `GET /files/:id` | Authenticated attachment download (`{ scope }` supported) with `X-Content-Type-Options: nosniff` (when `attachments` is enabled) |
 | `GET /health` | Health check returning `{ ok, auth, uptime }` |
 | `GET /auth/:token` | Sign in with a personal or agent link |
-| `POST /auth/action` | Group actions (invite, read-only, remove, replace link, agent links) |
+| `POST /auth/action` | Group actions (invite gated by `inviteRule`, read-only, remove, replace link, agent links) |
 | `POST /auth/logout` | Clear the browser cookie without revoking the link |
 
 ### WebSocket Messages (`/ws`)
@@ -232,14 +233,14 @@ export const APP_COLLECTION_VIEWS: CollectionViewDefinition[] = [
 ];
 ```
 
-Collection views automatically inherit `read`, `readItem`, and `capabilityField` rules from their source schema across SSR, `/ws`, and `/mcp`.
+Collection views automatically inherit `read`, `readItem` (including `{ scope }`), and `capabilityField` rules from their source schema across SSR, `/ws`, and `/mcp`.
 
 ### Extensible MCP, Attachments & Custom Routes
 
 - **App-defined MCP skills, prompts & tools:** Pass `mcp: { instructions, guide, prompts, tools }` to `createAppServer` (with `loadMarkdownSkill(path)` for markdown skill files) so MCP clients learn your domain rules directly via `initialize`, `patchwork://guide`, and `prompts/list`, with per-caller `access` filtering.
-- **First-class attachments:** Pass `attachments: true` (or `AttachmentsOptions`) to enable `request_upload_url` over MCP (single-use HMAC-sealed `PUT /uploads/:token`), browser `POST /uploads`, and authenticated `GET /files/:id` with `nosniff`, MIME allowlist (SVG/HTML excluded), and size limits.
+- **First-class attachments (with optional `{ scope }`):** Pass `attachments: true` (or `AttachmentsOptions`) to enable `request_upload_url` over MCP (single-use HMAC-sealed `PUT /uploads/:token`), browser `POST /uploads`, and authenticated `GET /files/:id` with `nosniff`, MIME allowlist (SVG/HTML excluded), size limits, and optional per-tenant `scope` enforcement.
 - **Custom routes:** Pass `onRequest: async (req, ctx) => Response | null` for any custom HTTP endpoint that needs Patchwork's `authenticate()`, `resolveRoles()`, `sealKey`, `store`, or `origin`.
-- **Bundled developer skill:** [`skills/patchwork/SKILL.md`](skills/patchwork/SKILL.md) teaches AI coding agents how to build schemas, `collectionViews`, Light DOM components, and `patchwork/test` stories (preserved automatically in `bun create` projects).
+- **Bundled developer skill:** [`skills/patchwork/SKILL.md`](skills/patchwork/SKILL.md) teaches AI coding agents how to build schemas, `{ scope }` tenancy, `collectionViews`, Light DOM components, and `patchwork/test` stories (preserved automatically in `bun create` projects).
 - **Live check from the terminal:**
   ```bash
   bun run mcp -- --url http://localhost:3000 --doctor
@@ -290,42 +291,43 @@ src/
     mcp-ext.ts                # App-extensible MCP types, loadMarkdownSkill, core tool schemas
     mcp-sessions.ts           # Stateful Mcp-Session-Id, GET /mcp SSE, live revocation & presence
     mcp.ts                    # /mcp JSON-RPC handler (tools, batch patch, guide, custom prompts/tools)
-    attachments.ts            # First-class signed uploads (PUT /uploads/:token, POST /uploads, GET /files/:id)
+    attachments.ts            # First-class signed & scoped uploads (PUT /uploads/:token, POST /uploads, GET /files/:id)
     json-patch.ts             # RFC 6902 patch & diff helpers
     fs-atomic.ts              # Atomic single/two-phase batch file writes & orphan .tmp sweep
-    access.ts                 # Strict access rules ("human", { all }, humanOnly), RolesSource, capability actors
+    scope.ts                  # Scoped multi-tenancy ({ scope }) evaluation, validation & circle discovery
+    access.ts                 # Strict access rules ("human", { all }, { scope }, humanOnly), RolesSource, capability actors
     schema-types.ts           # Declarative schema & rule type definitions
     schema-describe.ts        # Rich MCP schema descriptions, instructions & patchwork://guide builder
     schema.ts                 # Structural validation, boot validateSchemas(), derived policies
     collection-views.ts       # Declarative filtered/searched/sorted/paginated views & rollups
     affordances.ts            # Viewer-specific UI affordances (allowedMoves, canRemove, editableFields)
-    rules-checks.ts           # Cross-doc ref, hasRole, preventRemoveWhen & move preventWhen guards
+    rules-checks.ts           # Cross-doc ref (sameField/matchFields), hasRole, preventRemoveWhen & move preventWhen guards
     rules-effects.ts          # Server fills (sequence/secret/actor/copy/product/sum) & numeric effects
     rules-eval.ts             # Unified pre-apply rule engine, stampActor & row/affordance projection
-    store.ts                  # Atomic file store, multi-doc transactions, flush(), derived views
+    store.ts                  # Atomic file store, multi-doc transactions, flush(), derived views (projectInputs)
     doc-batch.ts              # Atomic multi-doc batch patch execution & rollback
-    doc-access.ts             # Unified auth, read/write, transaction, and workspace filtering pipeline
+    doc-access.ts             # Unified auth, read/write, transaction, circle projection & workspace filtering
     activity.ts               # Append-only audit log with startup hydration, rotation & `activity` view
-    auth.ts                   # Trust rules & group actions
+    auth.ts                   # Trust rules (`inviteRule`) & group actions
     crypto.ts                 # Tokens, SHA-256, decoupled SEAL_KEY AES-GCM sealing, cookies
-    presence.ts               # Combined WS + MCP live transient presence projection
+    presence.ts               # Combined WS + MCP live transient presence & circle-filtered member projection
     proxy.ts                  # TRUST_PROXY / PUBLIC_ORIGIN IP, Secure cookie, Origin & CSP headers
     rate-limit.ts             # Bounded TTL IP failure rate limiter (/auth, /mcp, /ws, capability codes)
     auth-routes.ts            # /auth/* HTTP handlers & revoked note TTL consumption
     ops.ts                    # Prod fail-closed guard, note TTL pruning, SSR shell loader, drain
     ssr.ts                    # Light DOM server rendering with data-rev & data-epoch
-    ws-hub.ts                 # Multiplexed /ws hub, batch-patch, per-socket queues, live revocation
+    ws-hub.ts                 # Multiplexed /ws hub, batch-patch, per-socket queues, live revocation & circle updates
     server.ts                 # createAppServer()
     test-harness.ts           # `patchwork/test` createAppHarness() story harness
     client/
       index.ts                # Public browser package barrel (`patchwork/client`)
       helpers.ts              # Pure helpers: emitDocPatch, readAffordances, getItemKey, buildAgentMcpConfig
       template.ts             # Reusable <template> helper
-      dom-attrs.ts            # Safe attribute & doc:// ref helpers
+      dom-attrs.ts            # Safe attribute & doc:// ref helpers (preserving `inline`)
       dom-patch.ts            # Non-destructive RFC 6902 patch -> Light DOM applier
       dom-sync.ts             # Multiplexed browser sync, pong watchdog, data-sync-state, doc-error
       icons.ts                # Extensible core Lucide icons (`patchwork/client/icons`)
-      members-card.ts         # <members-card> modal with inline & ::part(trigger) support
+      members-card.ts         # <members-card> modal with inline / data-inline & ::part(trigger) support
       member-row.ts           # <member-row> slotted item
       agent-row.ts            # <agent-row> slotted item with Copy MCP config
 ```

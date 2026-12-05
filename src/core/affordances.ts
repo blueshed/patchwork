@@ -3,6 +3,7 @@ import type { Actor } from "./auth.ts";
 import { isRecord } from "./json-patch.ts";
 import { isBlockedByGuards, isItemBlockedFromRemoval, isServerStampedField, matchesWhere } from "./rules-checks.ts";
 import { canApplyNumericEffects } from "./rules-effects.ts";
+import { collectSchemaScopeRules } from "./scope.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
@@ -77,7 +78,7 @@ export function computeItemAffordances(
   ctx: AccessContext,
   docs?: Record<string, unknown>,
 ): ItemAffordances {
-  const itemCtx: AccessContext = { ...ctx, item };
+  const itemCtx: AccessContext = { ...ctx, item, docs: ctx.docs ?? docs };
   const allowedMoves: string[] = [];
   const editableFields: string[] = [];
 
@@ -163,7 +164,7 @@ export function attachDocumentAffordances(
   const isCap = isCapabilityActor(actor);
   for (const [colName, col] of Object.entries(collections)) {
     if (isCap && !Object.hasOwn(out, colName)) continue;
-    const colCtx: AccessContext = { doc: docName, collection: colName, roles };
+    const colCtx: AccessContext = { doc: docName, collection: colName, roles, docs };
     if (col.add !== undefined || col.allowAdd === false || schema.affordances === true) {
       const addKey = `canAdd${capitalize(colName)}`;
       if (!Object.hasOwn(schema.fields ?? {}, addKey) && !Object.hasOwn(collections, addKey)) {
@@ -218,6 +219,7 @@ export function attachDocumentAffordances(
 export function schemaNeedsPerSocketProjection(schema: DocumentSchema | undefined): boolean {
   if (!schema) return false;
   if (schemaUsesAffordances(schema)) return true;
+  if (collectSchemaScopeRules(schema).length > 0) return true;
   return Object.values(schema.collections ?? {}).some((col) => Boolean(col.readItem || col.capabilityField));
 }
 
@@ -246,7 +248,7 @@ export function projectDocumentForActor(
       if (docIsPublic) {
         filtered[key] = val;
       } else if (Object.hasOwn(fields, key) && fields[key]!.read) {
-        if (matchesAccessRule(fields[key]!.read, actor, { doc: docName, roles, item: doc })) {
+        if (matchesAccessRule(fields[key]!.read, actor, { doc: docName, roles, item: doc, docs })) {
           filtered[key] = val;
         }
       }
@@ -261,7 +263,7 @@ export function projectDocumentForActor(
     const allowRow = (itemId: string, item: unknown): boolean => {
       if (!isRecord(item)) return false;
       if (col.readItem) {
-        return matchesAccessRule(col.readItem, actor, { doc: docName, collection: colName, itemId, item, roles });
+        return matchesAccessRule(col.readItem, actor, { doc: docName, collection: colName, itemId, item, roles, docs });
       }
       return capMatchesCol && actor?.capability?.itemId === itemId;
     };

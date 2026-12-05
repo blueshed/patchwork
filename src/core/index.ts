@@ -12,6 +12,7 @@ export {
   type DocPolicies,
   type DocPolicy,
   type RolesSource,
+  type ScopedAccessRule,
 } from "./access.ts";
 
 export { ACTIVITY_DOC, type ActivityEntry } from "./activity.ts";
@@ -44,7 +45,9 @@ export {
   type AgentLinkRecord,
   type MemberRecord,
   type MembersDocument,
+  type MembersVisibility,
   type PresenceSnapshot,
+  type ProjectMembersOptions,
   type WriteIntent,
 } from "./auth.ts";
 
@@ -150,6 +153,15 @@ export {
   type ScalarValue,
   type WhereFilter,
 } from "./schema.ts";
+
+export {
+  collectAllScopeRules,
+  collectSchemaScopeRules,
+  computeVisibleCircleMemberIds,
+  extractScopeRules,
+  matchesScopedRule,
+  ruleUsesScope,
+} from "./scope.ts";
 
 export {
   createAppServer,

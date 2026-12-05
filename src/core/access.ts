@@ -1,6 +1,9 @@
 import { hashesEqual, hashToken } from "./crypto.ts";
 import { isRecord } from "./json-patch.ts";
 import type { Actor } from "./auth.ts";
+import { matchesScopedRule, type ScopedAccessRule } from "./scope.ts";
+
+export type { ScopedAccessRule } from "./scope.ts";
 
 export interface CapabilityScope {
   doc: string;
@@ -35,6 +38,7 @@ export type AccessRule =
   | string[]
   | { role: string; humanOnly?: boolean }
   | { party: string; humanOnly?: boolean }
+  | { scope: ScopedAccessRule }
   | { any: AccessRule[] }
   | { all: AccessRule[] };
 
@@ -44,6 +48,10 @@ export interface AccessContext {
   collection?: string;
   itemId?: string;
   item?: Record<string, unknown>;
+  /** Loaded guard/scope documents for evaluating `{ scope: ScopedAccessRule }` rules. */
+  docs?: Record<string, unknown>;
+  /** Optional invite restriction checked during `invite` member actions. */
+  inviteRule?: AccessRule;
 }
 
 export interface DocPolicy {
@@ -66,6 +74,7 @@ export function isCapabilityActor(actor: Actor | null | undefined): boolean {
  * - "holder": only a capability actor whose scope matches the target item
  * - { role, humanOnly? }: strict role membership (NO implicit BDFL bypass)
  * - { party, humanOnly? }: actor.memberId === item[party] (NO implicit BDFL bypass)
+ * - { scope }: strict cross-doc scoped membership / role lookup (NO implicit BDFL bypass)
  * - { any }: at least one sub-rule matches
  * - { all }: every sub-rule matches
  * - string[]: memberId in list (or BDFL for legacy compatibility)
@@ -106,6 +115,10 @@ export function matchesAccessRule(
     if (isCap || !ctx.item || (rule.humanOnly && actor.isAgent)) return false;
     const partyVal = Object.hasOwn(ctx.item, rule.party) ? ctx.item[rule.party] : undefined;
     return typeof partyVal === "string" && partyVal === actor.memberId;
+  }
+
+  if ("scope" in rule) {
+    return matchesScopedRule(rule.scope, actor, ctx);
   }
 
   if ("any" in rule) {

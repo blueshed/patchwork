@@ -2,12 +2,13 @@ import type { HTMLBundle } from "bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DocPolicies, RolesSource } from "./access.ts";
+import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
 import type { AttachmentsOptions } from "./attachments.ts";
 import type { CollectionViewDefinition } from "./collection-views.ts";
 import type { BatchPatchEntry, BatchPatchResultItem } from "./doc-access.ts";
 import type { JsonPatchOperation } from "./json-patch.ts";
 import type { McpExtensionOptions } from "./mcp-ext.ts";
+import type { MembersVisibility } from "./presence.ts";
 import type { DocumentSchemas } from "./schema.ts";
 import { createAppServer, type CustomRouteHandler } from "./server.ts";
 import type { DocumentValidator, ViewDefinition } from "./store.ts";
@@ -20,6 +21,8 @@ export interface AppHarnessOptions {
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
   rolesSource?: RolesSource;
+  membersVisibility?: MembersVisibility;
+  inviteRule?: AccessRule;
   csp?: string;
   mcp?: McpExtensionOptions;
   attachments?: boolean | AttachmentsOptions;
@@ -125,6 +128,8 @@ export function createAppHarness(options: AppHarnessOptions = {}): AppHarness {
     validators: options.validators,
     docPolicies: options.docPolicies,
     rolesSource: options.rolesSource,
+    membersVisibility: options.membersVisibility,
+    inviteRule: options.inviteRule,
     csp: options.csp,
     mcp: options.mcp,
     attachments: options.attachments,

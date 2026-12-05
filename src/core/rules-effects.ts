@@ -3,6 +3,7 @@ import type { Actor } from "./auth.ts";
 import { generateToken } from "./crypto.ts";
 import { isForbiddenKey, isRecord } from "./json-patch.ts";
 import { matchesWhere } from "./rules-checks.ts";
+import { collectSchemaScopeRules } from "./scope.ts";
 import type {
   CollectionSchema,
   DocumentSchema,
@@ -29,6 +30,7 @@ export function collectRuleDocs(
 ): string[] {
   const names = new Set<string>([docName]);
   if (!schema) return [docName];
+  for (const s of collectSchemaScopeRules(schema)) names.add(s.doc);
 
   const scanFields = (fields: Record<string, FieldSchema>) => {
     for (const field of Object.values(fields)) {

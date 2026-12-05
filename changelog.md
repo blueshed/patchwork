@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.18.0] - 2026-12-05
+
+### Fixed
+- **`<members-card inline>` Light DOM hydration (`src/core/client/dom-attrs.ts`, `src/core/client/members-card.ts`):** Added `"inline"` to `isReservedAttribute` so SSR and live `/ws` hydration never strip the `inline` layout attribute from `<members-card inline>`, and added `:host([data-inline])` support alongside `:host([inline])`.
+
+### Added
+- **Multi-tenant `{ scope }` access rules (`src/core/scope.ts`, `src/core/access.ts`, `src/core/rules-checks.ts`, `src/core/rules-effects.ts`, `src/core/rules-eval.ts`, `src/core/affordances.ts`, `src/core/collection-views.ts`, `src/core/schema.ts`, `src/core/schema-describe.ts`):** Added `{ scope: { doc, collection, scopeField, memberField, itemField?, roleField?, roles?, humanOnly? } }` for strict per-book / per-workspace row isolation and writes (zero implicit BDFL bypass), supporting `"$id"` on `itemField` and `scopeField`, composition inside `{ any }` / `{ all }`, boot-time validation, MCP schema descriptions, `collectionViews` rollups, and live `/ws` + MCP SSE re-projection when membership docs change.
+- **Same-scope reference integrity (`src/core/schema-types.ts`, `src/core/schema.ts`, `src/core/rules-checks.ts`, `src/core/rules-eval.ts`):** Added `sameField` and `matchFields` to `FieldRefRule` to block cross-tenant references on add, single-field edits, scope-field moves, and `nested` collections (automatically falling back to parent item fields such as `flows.items.<id>.splits[].whatId` matching parent `bookId`).
+- **Derived views with projected inputs (`src/core/store.ts`, `src/core/doc-access.ts`, `src/core/ws-hub.ts`, `src/core/mcp-sessions.ts`):** Added `ViewDefinition.projectInputs?: boolean` (implies `viewerScoped: true`) so multi-document derived views automatically receive per-viewer projected dependency snapshots and live `/ws` + MCP SSE invalidation whenever a guard/scope document changes.
+- **Scoped member directory & `inviteRule` (`src/core/scope.ts`, `src/core/presence.ts`, `src/core/auth.ts`, `src/core/auth-routes.ts`, `src/core/doc-access.ts`, `src/core/ws-hub.ts`, `src/core/server.ts`, `src/core/test-harness.ts`):** Added `membersVisibility?: "all" | "circle"` (auto-discovering `{ scope }` collections so non-BDFL users only see themselves, their inviter, their invitees, and shared-scope collaborators, with filtered presence `activeCount`, live `/ws` updates on scope changes, and scoped `activity` privacy) and `inviteRule?: AccessRule` (enforced on `POST /auth/action` and reflected in truthful `canInvite` on `<members-card>`).
+- **Scoped attachments (`src/core/attachments.ts`, `src/core/server.ts`):** Extended `attachments.upload` and `attachments.read` to support `{ scope }` rules via optional `scope` on MCP `request_upload_url`, `POST /uploads` (`?scope=`, `x-upload-scope`, or multipart form field), sealed `PUT /uploads/:token`, persisted `<id>.meta.json`, and `GET /files/:id` (with `Cache-Control: private, no-cache` and instant access revocation when scope membership is removed).
+- **Multi-tenant regression suite (`src/core/v18.test.ts`):** Added end-to-end tests covering `<members-card inline>` hydration, boot-time validation, strict multi-book isolation, nested `sameField` / `matchFields`, `humanOnly` AI agent rules, `projectInputs` + live WS & MCP SSE invalidation, `"circle"` directory/presence/activity privacy, `inviteRule`, and scoped attachments.
+
 ## [0.17.0] - 2026-12-05
 
 ### Fixed

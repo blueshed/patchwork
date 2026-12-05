@@ -97,7 +97,7 @@ export function resolveItemTag(
 }
 
 export function isReservedAttribute(name: string): boolean {
-  return name === "slot" || name.startsWith("data-");
+  return name === "slot" || name === "inline" || name.startsWith("data-");
 }
 
 export function setJsonAttribute(

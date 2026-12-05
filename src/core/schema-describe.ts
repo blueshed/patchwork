@@ -1,4 +1,5 @@
 import type { AccessRule } from "./access.ts";
+import { ruleUsesScope } from "./scope.ts";
 import type {
   CollectionSchema,
   DocumentSchemas,
@@ -15,6 +16,12 @@ function formatRule(rule: AccessRule): string {
   if (Array.isArray(rule)) return rule.join("|");
   if ("role" in rule) return `role:${rule.role}${rule.humanOnly ? "(human)" : ""}`;
   if ("party" in rule) return `party:${rule.party}${rule.humanOnly ? "(human)" : ""}`;
+  if ("scope" in rule) {
+    const s = rule.scope;
+    const roles = s.roles?.length ? `:${s.roles.join("|")}` : "";
+    const human = s.humanOnly ? "(human)" : "";
+    return `scope:${s.doc}/${s.collection}(${s.itemField ?? s.scopeField}->${s.scopeField}${roles})${human}`;
+  }
   if ("any" in rule) return rule.any.map(formatRule).join("|");
   if ("all" in rule) return rule.all.map(formatRule).join("&");
   return "restricted";
@@ -62,7 +69,13 @@ function formatFieldTags(f: FieldSchema): string {
   if (f.immutable) tags.push("immutable");
   if (f.ref) {
     const w = f.ref.where ? ` where ${formatWhere(f.ref.where)}` : "";
-    tags.push(`ref:${f.ref.doc}/${f.ref.collection}${w}`);
+    const sf = f.ref.sameField
+      ? ` same:${Array.isArray(f.ref.sameField) ? f.ref.sameField.join(",") : f.ref.sameField}`
+      : "";
+    const mf = f.ref.matchFields
+      ? ` match:${Object.entries(f.ref.matchFields).map(([k, v]) => `${k}=${v}`).join(",")}`
+      : "";
+    tags.push(`ref:${f.ref.doc}/${f.ref.collection}${w}${sf}${mf}`);
   }
   if (f.hasRole) {
     const role = typeof f.hasRole === "string" ? f.hasRole : f.hasRole.role;
@@ -133,6 +146,7 @@ function describeCollection(name: string, c: CollectionSchema): string {
   const seg = c.kind === "keyed" ? "<id>" : "<index>";
   const notes: string[] = [];
   if (serverFilled.length > 0) notes.push(`server-filled: ${serverFilled.join(", ")}`);
+  if (c.readItem && ruleUsesScope(c.readItem)) notes.push(`readItem: ${formatRule(c.readItem)}`);
   if (c.removableWhen) notes.push(`removableWhen: ${formatEditableWhen(c.removableWhen)}`);
   if (c.preventRemoveWhen?.length) {
     notes.push(`preventRemoveWhen: ${c.preventRemoveWhen.map((g) => `${g.doc}/${g.collection}`).join(", ")}`);

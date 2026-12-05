@@ -11,7 +11,7 @@ import { pruneRevokedNotes } from "./ops.ts";
 
 export {
   isCapabilityActor, matchesAccessRule, resolveActorRoles, resolveCapabilityActor,
-  type AccessContext, type AccessRule, type CapabilityScope, type DocPolicies, type DocPolicy, type RolesSource,
+  type AccessContext, type AccessRule, type CapabilityScope, type DocPolicies, type DocPolicy, type RolesSource, type ScopedAccessRule,
 } from "./access.ts";
 export {
   AUTH_COOKIE_MAX_AGE, AUTH_COOKIE_NAME, buildAuthCookie, buildClearAuthCookie,
@@ -19,7 +19,7 @@ export {
   parseCookie, resolveSealKey, sealToken, tryUnsealToken, unsealToken,
 } from "./crypto.ts";
 export { DEFAULT_REVOKED_NOTE_TTL_MS, MAX_REVOKED_NOTES, pruneRevokedNotes } from "./ops.ts";
-export { collectPresence, projectMembersForActor, type PresenceSnapshot } from "./presence.ts";
+export { collectPresence, projectMembersForActor, type MembersVisibility, type PresenceSnapshot, type ProjectMembersOptions } from "./presence.ts";
 
 export const MEMBERS_DOC = "members";
 
@@ -163,9 +163,7 @@ export function authorizeWrite(
   if (isCapabilityActor(actor)) {
     if (intent.kind !== "doc-patch") throw new Error("Capability link cannot perform this action");
     if (isMembersDoc(intent.doc)) throw new Error("Group membership must be updated through member actions");
-    if (actor.capability?.doc !== intent.doc) {
-      throw new Error(`Write access denied for "${intent.doc}"`);
-    }
+    if (actor.capability?.doc !== intent.doc) throw new Error(`Write access denied for "${intent.doc}"`);
     const writeRule = policies?.[intent.doc]?.write;
     if (writeRule && !matchesAccessRule(writeRule, actor, { doc: intent.doc, ...ctx })) {
       throw new Error(`Write access denied for "${intent.doc}"`);
@@ -207,6 +205,9 @@ export function authorizeWrite(
   switch (intent.kind) {
     case "invite": {
       if (!intent.name.trim()) throw new Error("Member name is required");
+      if (ctx?.inviteRule && !matchesAccessRule(ctx.inviteRule, actor, ctx)) {
+        throw new Error("You are not allowed to invite new members");
+      }
       return;
     }
     case "set-readonly": {
@@ -271,9 +272,9 @@ export function authorizeWrite(
   }
 }
 
-export function canWrite(actor: Actor | null, doc: MembersDocument, intent: WriteIntent): boolean {
+export function canWrite(actor: Actor | null, doc: MembersDocument, intent: WriteIntent, ctx?: AccessContext): boolean {
   try {
-    authorizeWrite(actor, doc, intent);
+    authorizeWrite(actor, doc, intent, undefined, ctx);
     return true;
   } catch {
     return false;
@@ -311,8 +312,9 @@ export function applyGroupAction(
   current: MembersDocument,
   action: GroupAction,
   sealKey: Buffer,
+  ctx?: AccessContext,
 ): GroupActionResult {
-  authorizeWrite(actor, current, action);
+  authorizeWrite(actor, current, action, undefined, ctx);
   const resolvedActor = actor!;
   const next = structuredClone(current);
   pruneRevokedNotes(next);

@@ -20,6 +20,8 @@ export interface ViewContext {
   actor?: Actor | null;
   roles?: ReadonlySet<string>;
   authEnabled?: boolean;
+  /** Optional per-viewer dependency projector used when `ViewDefinition.projectInputs` is true. */
+  projectDep?: (depName: string, raw: unknown) => Promise<unknown> | unknown;
 }
 
 export interface ViewDefinition {
@@ -28,6 +30,8 @@ export interface ViewDefinition {
   parameterized?: boolean;
   queryParams?: string[];
   viewerScoped?: boolean;
+  /** When true (implies `viewerScoped: true`), each doc in `deps` is passed through `projectDocumentForActor` before `compute()` runs. */
+  projectInputs?: boolean;
   read?: AccessRule;
   capability?: boolean;
   compute: (docs: Record<string, unknown>, params: URLSearchParams, ctx?: ViewContext) => unknown;
@@ -40,6 +44,7 @@ export interface TransactionContext {
 
 export type DocumentValidator = (data: unknown) => void;
 export type ChangeListener = (doc: string, patch: JsonPatchOperation[], value: unknown, rev: number) => void;
+
 export class JsonDocumentStore {
   private readonly dataDir: string;
   private readonly cache = new Map<string, unknown>();
@@ -89,7 +94,7 @@ export class JsonDocumentStore {
     if (seen.has(name)) return false;
     seen.add(name);
     const def = this.views.get(name);
-    return Boolean(def && (def.viewerScoped || def.deps.some((d) => this.isViewerScopedView(d, seen))));
+    return Boolean(def && (def.viewerScoped || def.projectInputs || def.deps.some((d) => this.isViewerScopedView(d, seen))));
   }
 
   subscribe(listener: ChangeListener): () => void {
@@ -113,7 +118,6 @@ export class JsonDocumentStore {
       this.assertValidName(dep);
       if (dep === view.name) throw new Error(`Circular view dependency on "${view.name}"`);
     }
-
     const visitsTarget = (current: string, seen: Set<string>): boolean => {
       if (current === view.name) return true;
       if (seen.has(current)) return false;
@@ -121,7 +125,6 @@ export class JsonDocumentStore {
       const def = this.views.get(current);
       return def ? def.deps.some((next) => visitsTarget(next, seen)) : false;
     };
-
     for (const dep of view.deps) {
       if (visitsTarget(dep, new Set())) throw new Error(`Circular view dependency involving "${view.name}"`);
     }
@@ -181,14 +184,15 @@ export class JsonDocumentStore {
     return Object.fromEntries(entries.filter((e): e is readonly [string, unknown] => e !== null));
   }
 
-  private async computeView(
-    name: string,
-    params: URLSearchParams,
-    cacheResult: boolean,
-    ctx?: ViewContext,
-  ): Promise<unknown> {
+  private async computeView(name: string, params: URLSearchParams, cacheResult: boolean, ctx?: ViewContext): Promise<unknown> {
     const view = this.views.get(name)!;
-    const depEntries = await Promise.all(view.deps.map(async (dep) => [dep, await this.get(dep, ctx)] as const));
+    const depEntries = await Promise.all(
+      view.deps.map(async (dep) => {
+        const raw = await this.get(dep, ctx);
+        const val = view.projectInputs && ctx?.projectDep ? await ctx.projectDep(dep, raw) : raw;
+        return [dep, val] as const;
+      }),
+    );
     const computed = structuredClone(view.compute(Object.fromEntries(depEntries), params, ctx));
     if (cacheResult) this.viewCache.set(name, structuredClone(computed));
     this.ensureRevision(name);
@@ -198,7 +202,6 @@ export class JsonDocumentStore {
   async get<T = unknown>(target: string, ctx?: ViewContext): Promise<T> {
     const { name, params, hasQuery } = parseDocTarget(target);
     this.assertValidName(name);
-
     const view = this.views.get(name);
     if (view) {
       if (hasQuery && !view.parameterized) throw new Error(`View "${name}" does not accept query parameters`);
@@ -209,10 +212,8 @@ export class JsonDocumentStore {
 
     if (hasQuery) throw new Error(`Document "${name}" does not accept query parameters`);
     if (this.cache.has(name)) return structuredClone(this.cache.get(name)) as T;
-
     const file = Bun.file(this.getFilePath(name));
     if (!(await file.exists())) throw new Error(`Document "${name}" not found`);
-
     const data = (await file.json()) as T;
     if (this.cache.has(name)) return structuredClone(this.cache.get(name)) as T;
     this.cache.set(name, structuredClone(data));
@@ -345,13 +346,7 @@ export class JsonDocumentStore {
         const nextVal = staged.get(name);
         const patch = diffJson(originals.get(name), nextVal);
         if (patch.length === 0) continue;
-        pending.push({
-          name,
-          filePath: this.getFilePath(name),
-          content: `${JSON.stringify(nextVal, null, 2)}\n`,
-          nextVal,
-          patch,
-        });
+        pending.push({ name, filePath: this.getFilePath(name), content: `${JSON.stringify(nextVal, null, 2)}\n`, nextVal, patch });
       }
 
       const emitted: Array<{ name: string; patch: JsonPatchOperation[]; next: unknown; rev: number }> = [];
@@ -372,7 +367,6 @@ export class JsonDocumentStore {
   async patch<T = unknown>(name: string, operations: JsonPatchOperation[]): Promise<T> {
     this.assertValidName(name);
     if (this.views.has(name)) throw new Error(`Document "${name}" is a read-only derived view`);
-
     const previous = this.queues.get(name) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
       await this.warmDependentViews(name);
@@ -386,7 +380,6 @@ export class JsonDocumentStore {
       await this.recomputeDependents(name);
       return updated;
     });
-
     this.queues.set(name, next);
     return next;
   }

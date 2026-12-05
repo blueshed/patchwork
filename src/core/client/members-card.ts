@@ -21,9 +21,9 @@ interface PendingReasonAction {
 const renderTemplate = htmlTemplate(`
   <style>
     :host { display: contents; }
-    :host([inline]) { display: inline-flex; align-items: center; }
+    :host([inline]), :host([data-inline]) { display: inline-flex; align-items: center; }
     .trigger { position: fixed; top: var(--wa-space-m); right: var(--wa-space-m); z-index: 10; }
-    :host([inline]) .trigger { position: static; top: auto; right: auto; z-index: auto; }
+    :host([inline]) .trigger, :host([data-inline]) .trigger { position: static; top: auto; right: auto; z-index: auto; }
     .trigger-inner { display: inline-flex; align-items: center; gap: var(--wa-space-2xs); }
     .presence-dot {
       display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 9999px; flex-shrink: 0;

@@ -1,6 +1,6 @@
 import type { HTMLBundle } from "bun";
 import { resolve } from "node:path";
-import type { DocPolicies, RolesSource } from "./access.ts";
+import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
 import { ACTIVITY_DOC, createActivityLog, type ActivityEntry } from "./activity.ts";
 import { createAttachmentRoutes, createAttachmentsManager, type AttachmentsOptions } from "./attachments.ts";
 import {
@@ -11,6 +11,7 @@ import {
   resolveSealKey,
   type Actor,
   type MembersDocument,
+  type MembersVisibility,
   type PresenceSnapshot,
 } from "./auth.ts";
 import { createAuthRoutes, UNAUTHENTICATED_NOTE } from "./auth-routes.ts";
@@ -41,6 +42,7 @@ import {
 } from "./proxy.ts";
 import { createRateLimiter } from "./rate-limit.ts";
 import { policiesFromSchemas, validateSchemas, validatorFromSchema, type DocumentSchemas } from "./schema.ts";
+import { collectSchemaScopeRules } from "./scope.ts";
 import { renderDocumentsHtml, renderNotePage } from "./ssr.ts";
 import { JsonDocumentStore, parseDocTarget, type DocumentValidator, type ViewDefinition } from "./store.ts";
 import { createWsHub, type ProjectedEntry, type WsData } from "./ws-hub.ts";
@@ -75,6 +77,10 @@ export interface AppServerOptions {
   validators?: Record<string, DocumentValidator>;
   docPolicies?: DocPolicies;
   rolesSource?: RolesSource;
+  /** Controls member directory & presence visibility: `"all"` (default) or `"circle"` (self, inviter, invitees, shared scopes). */
+  membersVisibility?: MembersVisibility;
+  /** Optional access rule restricting who may invite new members (in addition to non-readonly human). */
+  inviteRule?: AccessRule;
   /** Custom Content-Security-Policy header for HTML responses (overrides `DEFAULT_HTML_CSP`). */
   csp?: string;
   /** App-defined MCP instructions, `patchwork://guide` appendix, custom prompts, and custom tools. */
@@ -158,11 +164,23 @@ export function createAppServer(options: AppServerOptions) {
   let getPresence: () => PresenceSnapshot = () => ({ memberSessions: new Map(), agentSessions: new Map() });
   const docAccess = createDocAccess({
     store, rootToken, sealKey, docPolicies, schemas, rolesSource: options.rolesSource,
+    membersVisibility: options.membersVisibility, inviteRule: options.inviteRule,
     getMembersDoc, collectPresence: () => getPresence(), recordActivity,
   });
 
-  canViewActivity = (entry, actor, roles) =>
-    Boolean(actor && (isMembersDoc(entry.doc) ? actor.isBdfl && !actor.isAgent : docAccess.canRead(actor, entry.doc, null, roles)));
+  const scopedDocs = new Set<string>(
+    Object.entries(schemas ?? {})
+      .filter(([, s]) => collectSchemaScopeRules(s).length > 0)
+      .map(([name]) => name),
+  );
+  canViewActivity = (entry, actor, roles) => {
+    if (!actor) return false;
+    if (isMembersDoc(entry.doc)) return actor.isBdfl && !actor.isAgent;
+    if (options.membersVisibility === "circle" && !actor.isBdfl && (scopedDocs.has(entry.doc) || entry.doc === "files")) {
+      return entry.actor === actor.memberId || entry.actor.startsWith(`${actor.memberId} (`);
+    }
+    return docAccess.canRead(actor, entry.doc, null, roles);
+  };
   const wsHub = createWsHub({ store, rootToken, sealKey, getMembersDoc, access: docAccess, getPresence: () => getPresence() });
   const mcpSessions = createMcpSessionManager({
     store, rootToken, getMembersDoc, access: docAccess, onPresenceChange: () => wsHub.broadcastMembersPresence(),
@@ -173,6 +191,7 @@ export function createAppServer(options: AppServerOptions) {
     ? createAttachmentsManager({
         dataDir, rootToken, sealKey,
         options: options.attachments === true ? {} : options.attachments,
+        readDocs: docAccess.readDocsByNames,
         recordActivity,
       })
     : null;
@@ -183,6 +202,7 @@ export function createAppServer(options: AppServerOptions) {
     revokedNoteTtlMs: options.revokedNoteTtlMs,
     getMembersDoc,
     authenticateRequest: docAccess.authenticateRequest,
+    resolveInviteContext: docAccess.resolveInviteContext,
     enqueueMembersOp,
     closeRevokedSockets: (revoked) => {
       wsHub.closeRevokedSockets(revoked);

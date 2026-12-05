@@ -1,12 +1,6 @@
 import {
-  collectPresence,
-  hashesEqual,
-  isMembersDoc,
-  MEMBERS_DOC,
-  projectMembersForActor,
-  type Actor,
-  type MembersDocument,
-  type PresenceSnapshot,
+  collectPresence, hashesEqual, isMembersDoc, MEMBERS_DOC,
+  type Actor, type MembersDocument, type PresenceSnapshot,
 } from "./auth.ts";
 import type { BatchPatchEntry, DocAccess } from "./doc-access.ts";
 import { diffJson, isJsonPatch, isRecord, type JsonPatchOperation } from "./json-patch.ts";
@@ -56,8 +50,7 @@ export function createWsHub(options: WsHubOptions) {
   function enqueueSocket(ws: Bun.ServerWebSocket<WsData>, fn: () => Promise<void> | void): Promise<void> {
     const prev = socketQueues.get(ws) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(async () => {
-      if (!activeSockets.has(ws)) return;
-      await fn();
+      if (activeSockets.has(ws)) await fn();
     });
     socketQueues.set(ws, next);
     return next;
@@ -82,7 +75,8 @@ export function createWsHub(options: WsHubOptions) {
       doc.members.some((m) => m.tokenHash && hashesEqual(m.tokenHash, actor.tokenHash)) ||
       doc.agents.some((a) => hashesEqual(a.tokenHash, actor.tokenHash));
     if (!stillActive) return;
-    const nextView = projectMembersForActor(doc, actor, rootToken, sealKey, getPresence());
+    const nextView = await access.projectMembers(actor, doc, getPresence());
+    if (!activeSockets.has(ws) || !ws.data.subscribedMembers) return;
     const delta = ws.data.lastMembersView
       ? diffJson(ws.data.lastMembersView, nextView)
       : [{ op: "replace" as const, path: "", value: nextView }];
@@ -123,8 +117,12 @@ export function createWsHub(options: WsHubOptions) {
     }
   }
 
-  function scheduleProjectedSync(ws: Bun.ServerWebSocket<WsData>, target: string, entry: ProjectedEntry): void {
-    void enqueueSocket(ws, () => syncProjectedEntryNow(ws, target, entry));
+  function scheduleProjectedDocSync(baseName: string): void {
+    for (const ws of [...activeSockets]) {
+      for (const [target, entry] of [...ws.data.projectedDocs]) {
+        if (entry.baseName === baseName) void enqueueSocket(ws, () => syncProjectedEntryNow(ws, target, entry));
+      }
+    }
   }
 
   function revalidateSubscriptionsOnRoleChange(): void {
@@ -238,12 +236,7 @@ export function createWsHub(options: WsHubOptions) {
   async function message(ws: Bun.ServerWebSocket<WsData>, raw: string | Buffer<ArrayBuffer>): Promise<void> {
     const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      sendError(ws, "Invalid JSON payload");
-      return;
-    }
+    try { parsed = JSON.parse(text); } catch { sendError(ws, "Invalid JSON payload"); return; }
 
     if (isRecord(parsed) && parsed.type === "ping") {
       ws.send(JSON.stringify({ type: "pong" }));
@@ -253,14 +246,12 @@ export function createWsHub(options: WsHubOptions) {
       await handleBatchPatch(ws, parsed.patches);
       return;
     }
-
     if (!isRecord(parsed) || typeof parsed.type !== "string" || typeof parsed.doc !== "string" || !parsed.doc) {
       sendError(ws, 'Expected { type: "subscribe" | "unsubscribe" | "patch" | "batch-patch", doc }');
       return;
     }
 
     const { type, doc } = parsed;
-
     switch (type) {
       case "subscribe": {
         await enqueueSocket(ws, async () => {
@@ -274,7 +265,7 @@ export function createWsHub(options: WsHubOptions) {
             if (isMembersDoc(target.name)) {
               if (!rootToken || !sealKey || !ws.data.actor || ws.data.actor.capability) return;
               const currentRev = membersViewRev;
-              const projected = projectMembersForActor(await getMembersDoc(), ws.data.actor, rootToken, sealKey, getPresence());
+              const projected = await access.projectMembers(ws.data.actor, await getMembersDoc(), getPresence());
               if (!activeSockets.has(ws)) return;
               ws.data.subscribedMembers = true;
               ws.data.lastMembersView = projected;
@@ -327,10 +318,7 @@ export function createWsHub(options: WsHubOptions) {
       }
 
       case "patch": {
-        if (!isJsonPatch(parsed.patch)) {
-          sendError(ws, "Expected an RFC 6902 JSON Patch array", doc);
-          return;
-        }
+        if (!isJsonPatch(parsed.patch)) { sendError(ws, "Expected an RFC 6902 JSON Patch array", doc); return; }
         try {
           if (ws.data.actor?.capability && !(await access.isCapabilityStillValid(ws.data.actor))) {
             revokeSocket(ws, "This access link is no longer valid.");
@@ -358,39 +346,31 @@ export function createWsHub(options: WsHubOptions) {
       }
 
       if (access.needsPerSocketProjection(doc)) {
-        for (const ws of [...activeSockets]) {
-          for (const [target, entry] of [...ws.data.projectedDocs]) {
-            if (entry.baseName === doc) scheduleProjectedSync(ws, target, entry);
-          }
-        }
+        scheduleProjectedDocSync(doc);
       } else {
         publish(topicFor(doc), JSON.stringify({ type: "patch", doc, rev, epoch: serverEpoch, patch }));
       }
 
       for (const depDoc of access.getGuardDependentDocs(doc)) {
-        if (depDoc === doc || !access.needsPerSocketProjection(depDoc)) continue;
-        for (const ws of [...activeSockets]) {
-          for (const [target, entry] of [...ws.data.projectedDocs]) {
-            if (entry.baseName === depDoc) scheduleProjectedSync(ws, target, entry);
-          }
-        }
+        if (depDoc !== doc && access.needsPerSocketProjection(depDoc)) scheduleProjectedDocSync(depDoc);
       }
 
-      if (access.rolesSource && doc === access.rolesSource.doc) revalidateSubscriptionsOnRoleChange();
+      const roleChanged = Boolean(access.rolesSource && doc === access.rolesSource.doc);
+      if (roleChanged) revalidateSubscriptionsOnRoleChange();
+      if (roleChanged || access.isCircleScopeDoc(doc)) {
+        membersViewRev += 1;
+        broadcastMembersView();
+      }
       if (access.isCapabilityDoc(doc)) revalidateCapabilitySockets(doc);
     });
   }
 
   return {
-    open,
-    close,
-    message,
+    open, close, message,
     collectPresence: localPresence,
     broadcastMembersPresence: () => { membersViewRev += 1; broadcastMembersView(); },
     getMembersViewRev: () => membersViewRev,
     getServerEpoch: () => serverEpoch,
-    closeRevokedSockets,
-    closeAll,
-    attachStore,
+    closeRevokedSockets, closeAll, attachStore,
   };
 }

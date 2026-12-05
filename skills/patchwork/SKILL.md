@@ -1,6 +1,6 @@
 ---
 name: patchwork
-description: Build, extend, test, and deploy live multiplayer web apps with patchwork (Bun, Light DOM state, native Web Components, RFC 6902 JSON Patch, declarative schemas/rules, collection views, link auth, attachments, and extensible MCP). Use whenever creating or modifying a patchwork app, schema, view, Web Component, or test.
+description: Build, extend, test, and deploy live multiplayer web apps with patchwork (Bun, Light DOM state, native Web Components, RFC 6902 JSON Patch, declarative schemas/rules, scoped multi-tenancy, collection views, link auth, attachments, and extensible MCP). Use whenever creating or modifying a patchwork app, schema, view, Web Component, or test.
 ---
 
 # Building Apps with Patchwork
@@ -10,8 +10,8 @@ Patchwork is a framework-free live multiplayer web runtime on Bun. Plain JSON fi
 ## Core Mental Model
 
 1. **JSON files on disk (`data/<name>.json`)** hold all persisted state.
-2. **Schemas & rules (`DocumentSchemas`)** declare fields, collections, access policies, server-filled values, state transitions, references, guards, and cross-document numeric effects in one place — enforced across SSR, `/ws`, and `/mcp`.
-3. **Collection views (`CollectionViewDefinition[]`)** declare filtered, searched, sorted, paginated views and rollups that automatically inherit source access rules.
+2. **Schemas & rules (`DocumentSchemas`)** declare fields, collections, access policies (including per-workspace `{ scope }` tenancy), server-filled values, state transitions, same-scope references, guards, and cross-document numeric effects in one place — enforced across SSR, `/ws`, and `/mcp`.
+3. **Collection views (`CollectionViewDefinition[]`)** and **projected derived views (`projectInputs: true`)** automatically enforce source access rules per viewer and re-sync live when membership changes.
 4. **Light DOM holds state; Web Components draw UI.** The server hydrates `data/*.json` onto HTML attributes and slotted child elements. Components emit `doc-patch` events (RFC 6902 JSON Patch) and react to attributes/slots.
 5. **One WebSocket per tab (`/ws`)** and **Streamable HTTP + SSE MCP (`/mcp`)** share the exact same auth, projection, and atomic transaction pipeline.
 
@@ -34,10 +34,10 @@ src/
 
 ## Package Exports
 
-- `patchwork`: `createAppServer`, `resolveRootToken`, `resolveSealKey`, `installGracefulShutdown`, `drainServer`, `createCollectionView`, `validateSchemas`, `loadMarkdownSkill`, `DEFAULT_HTML_CSP`, `JsonDocumentStore`, schema/rule types, JSON Patch helpers, proxy/rate-limit helpers.
+- `patchwork`: `createAppServer`, `resolveRootToken`, `resolveSealKey`, `installGracefulShutdown`, `drainServer`, `createCollectionView`, `validateSchemas`, `loadMarkdownSkill`, `DEFAULT_HTML_CSP`, `JsonDocumentStore`, schema/rule/scope types (`ScopedAccessRule`, `MembersVisibility`), JSON Patch helpers, proxy/rate-limit helpers.
 - `patchwork/client`: `observeDomDocuments`, `createDomSyncClient`, `emitDocPatch`, `readAffordances`, `getItemKey`, `htmlTemplate`, `registerLucideIcons`, `addLucideIcons`, `applyPatchToElement`, `encodePointerSegment`.
 - `patchwork/client/icons`: Core Lucide icons + `addLucideIcons` / `registerLucideIcons(extraIcons)`.
-- `patchwork/client/members-card`: Registers `<members-card>` modal (supports `inline` attribute & `::part(trigger)` for headers; invite, online presence, read-only, replace link, agent links with Copy MCP config).
+- `patchwork/client/members-card`: Registers `<members-card>` modal (supports `inline` / `data-inline` attribute & `::part(trigger)` for headers; invite, online presence, read-only, replace link, agent links with Copy MCP config).
 - `patchwork/mcp` & `patchwork-mcp` CLI: MCP server + stdio bridge (`--url`, `--token`, `--code`, `--doctor`).
 - `patchwork/test`: `createAppHarness` story testing harness.
 
@@ -54,7 +54,9 @@ export function createServer(options = {}) {
     schemas: APP_SCHEMAS,
     collectionViews: APP_COLLECTION_VIEWS,
     views: APP_VIEWS,
-    attachments: true, // optional: request_upload_url MCP tool + PUT /uploads/:token + POST /uploads + GET /files/:id
+    membersVisibility: "circle", // optional: "all" (default) | "circle" (only inviter/invitees/shared-scope collaborators)
+    inviteRule: { any: ["bdfl", { role: "host" }] }, // optional: who can invite new members
+    attachments: true, // optional: true or { upload, read, ... } (both support { scope })
     mcp: {
       instructions: "App-specific rules shown to MCP agents on initialize.",
       guide: loadMarkdownSkill("./skills/domain.md"), // appended to patchwork://guide
@@ -142,7 +144,7 @@ export const APP_SCHEMAS: DocumentSchemas = {
 };
 ```
 
-### Access Rule Semantics (Strict — No Implicit BDFL Bypass on Roles/Parties)
+### Access Rule Semantics (Strict — No Implicit BDFL Bypass on Roles/Parties/Scopes)
 
 - `"public"`: Anyone, including unauthenticated visitors and capability holders.
 - `"all"`: Any signed-in member or agent (**never** capability holders).
@@ -151,14 +153,23 @@ export const APP_SCHEMAS: DocumentSchemas = {
 - `"holder"`: Only a capability actor whose `?code=` / `x-capability-code` matches that exact item.
 - `{ role: "kitchen", humanOnly?: true }`: Strict check against `rolesSource` (BDFL must hold the role too; `humanOnly: true` blocks agents inheriting the role).
 - `{ party: "supplier", humanOnly?: true }`: Strict check that `actor.memberId === item.supplier`.
+- `{ scope: { doc, collection, scopeField, memberField, itemField?, roleField?, roles?, humanOnly? } }`: Strict per-tenant membership check against a membership collection (e.g. `book-members/items`). Supports `"$id"` on `itemField` (key of the item itself, e.g. `books/items`) and `scopeField` (for book-owner bootstrap). **Never** implicitly bypassed by BDFL — if BDFL isn't a member of Mum's book, BDFL sees 0 rows.
 - `{ any: [...] }` / `{ all: [...] }`: Logical OR / AND across sub-rules (e.g. `{ all: ["human", { role: "bookkeeper" }] }`).
+
+### Multi-Tenant & Same-Scope Primitives
+
+- **Scoped row isolation:** Use `{ scope }` on `readItem`, `add`, `remove`, `write`, field `moves`, and `attachments` (`upload` / `read`). Changes to the membership doc automatically push live `/ws` diffs and MCP SSE notifications to affected viewers.
+- **Same-scope references (`ref.sameField` / `ref.matchFields`):** Add `sameField: "bookId"` (or `matchFields: { tenantId: "orgId" }`) to any `FieldRefRule` to block cross-tenant references on add, edits, scope-field changes, and `nested` collections (nested items automatically fall back to parent item fields like `bookId`).
+- **Projected derived views (`projectInputs: true`):** Set `projectInputs: true` on any `ViewDefinition` (implies `viewerScoped: true`) so every doc in `deps` is passed through `projectDocumentForActor` before `compute()` runs — zero tenant leaks and automatic live WS + MCP SSE invalidation when scope membership changes.
+- **Circle member directory & delegated invites:** Set `membersVisibility: "circle"` on `createAppServer` so non-BDFL users only see themselves, their inviter, their invitees, and collaborators who share a `{ scope }` with them (filtering `<members-card>`, `activeCount` presence, and `activity` entries on scoped docs). Set `inviteRule` (e.g. `{ any: ["bdfl", { role: "host" }] }`) to delegate inviting to specific roles while updating `canInvite` truthfully.
+- **Scoped attachments:** When `attachments: { upload: memberOfBook, read: memberOfBook }`, callers pass `scope: "<bookId>"` to MCP `request_upload_url` or `POST /uploads` (`?scope=`, `x-upload-scope`, or multipart `scope`). The scope is sealed into the upload token, persisted in `<id>.meta.json`, and enforced on every `GET /files/:id` (with `Cache-Control: private, no-cache`).
 
 ### Key Rules to Remember
 
 - Never send `fill`-managed, `stampField`, or `stampActor` fields in patches; the server computes/stamps them (including recomputing `product`/`sum` on edits).
 - `MoveRule` supports `where` (post-patch item preconditions, including `{ present: true }` for non-empty values, so fields can be set + moved in one patch), `whereMessage`, `preventWhen` (cross-doc guards with optional `keyField`), `stampField`, and `stampActor`.
 - Use `removableWhen` on collections, `editableWhen` on fields or `nested` collections, and `preventRemoveWhen` on referenced collections — `allowedMoves`, `canRemove`, and `editableFields` re-sync live over `/ws`.
-- `validateSchemas()` and `validateCollectionViews()` run automatically at boot and fail fast on typos or unsafe HTML attribute names (`onclick`, `style`, etc.; safe `on*` fields like `online`, `onHold`, `oneOff` are allowed).
+- `validateSchemas()` and `validateCollectionViews()` run automatically at boot and fail fast on typos, broken `{ scope }` / `sameField` targets, or unsafe HTML attribute names (`onclick`, `style`, etc.; safe `on*` fields like `online`, `onHold`, `oneOff` are allowed).
 
 ## Declarative Collection Views & Rollups
 
@@ -184,7 +195,7 @@ export const APP_COLLECTION_VIEWS: CollectionViewDefinition[] = [
 ];
 ```
 
-Collection views automatically inherit `read`, `readItem`, and `capabilityField` from their source schema and advertise query URI templates (`doc://checklist-page{?done,q,page,limit}`) over MCP.
+Collection views automatically inherit `read`, `readItem` (including `{ scope }`), and `capabilityField` from their source schema, compute rollups strictly over visible rows, and advertise query URI templates (`doc://checklist-page{?done,q,page,limit}`) over MCP.
 
 ## Writing Web Components (`src/app/components/`)
 
@@ -194,7 +205,7 @@ Collection views automatically inherit `read`, `readItem`, and `capabilityField`
 - Emit changes with `emitDocPatch(this, patch, optionalBackingDoc)` and read server-projected affordances with `readAffordances(itemEl)` (`allowedMoves`, `canRemove`, `editableFields`).
 - Listen for `doc-patched` for live reactions and `doc-error` for server refusal toasts.
 - Style connection state with `html[data-sync-state="connected" | "connecting" | "reconnecting" | "offline"]` and light/dark themes with `--pw-*` `light-dark(...)` tokens in `styles.css`.
-- Place `<members-card inline>` inside any page header (style trigger via `::part(trigger)`).
+- Place `<members-card data-doc="members" inline>` (or `data-inline`) inside any page header (style trigger via `::part(trigger)`); `inline` is preserved through SSR and live `/ws` hydration.
 - Register extra Lucide icons once in `src/app/client.ts` via `registerLucideIcons({ rocket: Rocket, ... })` (`DEFAULT_HTML_CSP` allows `connect-src 'self' data:` so `<wa-icon>` works out of the box).
 - Never write event handler attributes (`onclick`, `onload`), `style`, `src`, `href`, or `srcdoc` into JSON documents — `dom-patch` strips/refuses unsafe attributes everywhere.
 
@@ -241,7 +252,7 @@ describe("my app", () => {
 
 - Connected MCP agents receive `initialize` `instructions`, a live `patchwork://guide` resource, `patchwork-guide` prompt, tool annotations, URI templates (`resources/templates/list`), `expectedRev` conflict guards, `dryRun` diff previews, atomic multi-doc `patch_documents`, and live SSE `notifications/resources/updated`.
 - Extend MCP with `createAppServer({ mcp: { instructions, guide, prompts, tools } })` — custom prompts and tools accept optional `access: AccessRule` filtering per caller.
-- Enable binary uploads (receipts, PDFs, CSVs) with `createAppServer({ attachments: true | AttachmentsOptions })`: agents call `request_upload_url` → `PUT /uploads/:token` (single-use HMAC-sealed URL with MIME allowlist & size cap; SVG/HTML excluded by default), browsers `POST /uploads`, and downloads serve at authenticated `GET /files/:id` with `X-Content-Type-Options: nosniff`.
+- Enable binary uploads (receipts, PDFs, CSVs) with `createAppServer({ attachments: true | AttachmentsOptions })`: agents call `request_upload_url` (with optional `scope`) → `PUT /uploads/:token` (single-use HMAC-sealed URL with MIME allowlist & size cap; SVG/HTML excluded by default), browsers `POST /uploads` (`?scope=`, `x-upload-scope`, or multipart `scope`), and downloads serve at authenticated `GET /files/:id` with `X-Content-Type-Options: nosniff`.
 - Send atomic multi-doc patches over WebSocket with `{ type: "batch-patch", patches: [{ doc, patch, expectedRev? }, ...] }` or over MCP via `patch_documents` (all rule checks run together; any error rolls back all docs).
 - Verify any running server with: `bun run mcp -- --url http://localhost:3000 --token <token> --doctor` (or `--code <cap-code>`).
 

@@ -1,3 +1,4 @@
+import type { AccessContext } from "./access.ts";
 import {
   canWrite,
   MAX_AGENT_LINKS,
@@ -6,9 +7,18 @@ import {
 } from "./auth.ts";
 import { tryUnsealToken } from "./crypto.ts";
 
+export type MembersVisibility = "all" | "circle";
+
 export interface PresenceSnapshot {
   memberSessions: ReadonlyMap<string, number>;
   agentSessions: ReadonlyMap<string, number>;
+}
+
+export interface ProjectMembersOptions {
+  /** When set, restricts the visible member directory and online presence count to these IDs. */
+  visibleMemberIds?: ReadonlySet<string>;
+  /** Optional access context (roles, docs, inviteRule) used to compute truthful `canInvite`. */
+  inviteCtx?: AccessContext;
 }
 
 /** Counts open live sessions per member and per agent link (never persisted). */
@@ -42,11 +52,14 @@ export function projectMembersForActor(
   rootToken: string,
   sealKey: Buffer,
   presence?: PresenceSnapshot,
+  opts?: ProjectMembersOptions,
 ): Record<string, unknown> {
   const viewer = doc.members.find((m) => m.id === actor.memberId);
   const nameById = new Map(doc.members.map((m) => [m.id, m.name]));
+  const visibleIds = opts?.visibleMemberIds;
+  const visibleMembers = visibleIds ? doc.members.filter((m) => visibleIds.has(m.id)) : doc.members;
 
-  const members = doc.members.map((m) => {
+  const members = visibleMembers.map((m) => {
     const isBdfl = m.invitedBy === null;
     const isReadOnly = Boolean(m.readOnlyBy);
     const sessions = presence?.memberSessions.get(m.id) ?? 0;
@@ -78,13 +91,15 @@ export function projectMembersForActor(
       canRemove: canWrite(actor, doc, { kind: "remove-member", targetId: m.id, reason: "x" }),
     };
 
-    if (m.invitedBy) {
+    if (m.invitedBy && (!visibleIds || actor.isBdfl || visibleIds.has(m.invitedBy))) {
       entry.invitedBy = m.invitedBy;
       entry.invitedByName = nameById.get(m.invitedBy) ?? m.invitedBy;
     }
     if (m.readOnlyBy) {
       entry.readOnlyBy = m.readOnlyBy;
-      entry.readOnlyByName = nameById.get(m.readOnlyBy) ?? m.readOnlyBy;
+      if (!visibleIds || actor.isBdfl || visibleIds.has(m.readOnlyBy)) {
+        entry.readOnlyByName = nameById.get(m.readOnlyBy) ?? m.readOnlyBy;
+      }
     }
     if (m.readOnlyReason) entry.readOnlyReason = m.readOnlyReason;
     if (link) entry.link = link;
@@ -112,7 +127,7 @@ export function projectMembersForActor(
         });
 
   const ownAgentCount = doc.agents.filter((a) => a.memberId === actor.memberId).length;
-  const activeCount = doc.members.reduce(
+  const activeCount = visibleMembers.reduce(
     (acc, m) => acc + ((presence?.memberSessions.get(m.id) ?? 0) > 0 ? 1 : 0),
     0,
   );
@@ -126,7 +141,7 @@ export function projectMembersForActor(
     viewerAgentLabel: actor.agentLabel ?? "",
     viewerReadOnly: Boolean(viewer?.readOnlyBy),
     viewerReadOnlyReason: viewer?.readOnlyReason ?? "",
-    canInvite: canWrite(actor, doc, { kind: "invite", name: "x" }),
+    canInvite: canWrite(actor, doc, { kind: "invite", name: "x" }, opts?.inviteCtx),
     canCreateAgent: canWrite(actor, doc, { kind: "create-agent", label: "x" }),
     ownAgentCount,
     maxAgentLinks: MAX_AGENT_LINKS,

@@ -1,6 +1,7 @@
 import type { AccessRule, DocPolicies, RolesSource } from "./access.ts";
 import { isSafeAttrName, toKebabCase } from "./client/dom-attrs.ts";
 import { isForbiddenKey, isRecord, VALID_DOC_NAME } from "./json-patch.ts";
+import { assertScopeRulesValid } from "./scope.ts";
 import type {
   DocumentSchema,
   DocumentSchemas,
@@ -12,23 +13,10 @@ import type {
 import type { DocumentValidator } from "./store.ts";
 
 export type {
-  CollectionSchema,
-  DocumentSchema,
-  DocumentSchemas,
-  EditableWhenRule,
-  FieldFill,
-  FieldPredicate,
-  FieldRefRule,
-  FieldRoleRule,
-  FieldSchema,
-  FieldType,
-  MoveRule,
-  NestedCollectionSchema,
-  NumericEffect,
-  PatchOp,
-  RemoveGuard,
-  ScalarValue,
-  WhereFilter,
+  CollectionSchema, DocumentSchema, DocumentSchemas, EditableWhenRule,
+  FieldFill, FieldPredicate, FieldRefRule, FieldRoleRule, FieldSchema,
+  FieldType, MoveRule, NestedCollectionSchema, NumericEffect, PatchOp,
+  RemoveGuard, ScalarValue, WhereFilter,
 } from "./schema-types.ts";
 
 export function validateFieldValue(path: string, field: FieldSchema, value: unknown): void {
@@ -48,12 +36,7 @@ export function validateFieldValue(path: string, field: FieldSchema, value: unkn
   }
 }
 
-function validateNestedArray(
-  basePath: string,
-  nested: NestedCollectionSchema,
-  value: unknown,
-  skipFilled = false,
-): void {
+function validateNestedArray(basePath: string, nested: NestedCollectionSchema, value: unknown, skipFilled = false): void {
   if (!Array.isArray(value)) throw new Error(`Nested collection "${basePath}" must be an array`);
   if (nested.minItems !== undefined && value.length < nested.minItems) {
     throw new Error(`Nested collection "${basePath}" must have at least ${nested.minItems} item(s)`);
@@ -83,9 +66,7 @@ export function validateItemObject(
   for (const [key, field] of Object.entries(fields)) {
     const val = item[key];
     if (val === undefined) {
-      if (field.required && !(skipFilled && field.fill)) {
-        throw new Error(`Missing required field "${basePath}/${key}"`);
-      }
+      if (field.required && !(skipFilled && field.fill)) throw new Error(`Missing required field "${basePath}/${key}"`);
       continue;
     }
     validateFieldValue(`${basePath}/${key}`, field, val);
@@ -104,7 +85,6 @@ export function validateDocumentWithSchema(docName: string, schema: DocumentSche
   if (!isRecord(value)) throw new Error(`Document "${docName}" must be an object`);
   const fields = schema.fields ?? {};
   const collections = schema.collections ?? {};
-
   for (const key of Object.keys(value)) {
     if (isForbiddenKey(key) || (!Object.hasOwn(fields, key) && !Object.hasOwn(collections, key))) {
       throw new Error(`Path "/${key}" is not declared in schema for "${docName}"`);
@@ -138,11 +118,7 @@ export function validatorFromSchema(docName: string, schema: DocumentSchema): Do
   return (value) => validateDocumentWithSchema(docName, schema, value);
 }
 
-function assertPartyFieldsExist(
-  rule: AccessRule | undefined,
-  fields: Record<string, FieldSchema>,
-  context: string,
-): void {
+function assertPartyFieldsExist(rule: AccessRule | undefined, fields: Record<string, FieldSchema>, context: string): void {
   if (!rule || typeof rule === "string" || Array.isArray(rule)) return;
   if ("party" in rule) {
     if (!(rule.party in fields)) {
@@ -154,12 +130,18 @@ function assertPartyFieldsExist(
   if ("all" in rule) for (const sub of rule.all) assertPartyFieldsExist(sub, fields, context);
 }
 
-function assertEditableWhenFields(
-  rule: EditableWhenRule | undefined,
+function assertAccessRuleValid(
+  rule: AccessRule | undefined,
   fields: Record<string, FieldSchema>,
-  ctx: string,
-  label: string,
+  schemas: DocumentSchemas,
+  context: string,
+  allowItemId = false,
 ): void {
+  assertPartyFieldsExist(rule, fields, context);
+  assertScopeRulesValid(rule, fields, schemas, context, allowItemId);
+}
+
+function assertEditableWhenFields(rule: EditableWhenRule | undefined, fields: Record<string, FieldSchema>, ctx: string, label: string): void {
   if (!rule) return;
   const keys = "where" in rule ? Object.keys(rule.where) : [rule.field];
   for (const k of keys) {
@@ -167,12 +149,7 @@ function assertEditableWhenFields(
   }
 }
 
-function validateGuardList(
-  guards: RemoveGuard[] | undefined,
-  schemas: DocumentSchemas,
-  ctx: string,
-  label: string,
-): void {
+function validateGuardList(guards: RemoveGuard[] | undefined, schemas: DocumentSchemas, ctx: string, label: string): void {
   for (const guard of guards ?? []) {
     const refSchema = schemas[guard.doc];
     if (!refSchema) continue;
@@ -201,6 +178,8 @@ function checkFieldDefinition(
   nestedCols: Record<string, NestedCollectionSchema> | undefined,
   schemas: DocumentSchemas,
   rolesSource: RolesSource | undefined,
+  allowItemId: boolean,
+  parentFields?: Record<string, FieldSchema>,
 ): void {
   const ctx = `"${docName}" field "${path}"`;
   if (fieldName !== "tag" && fieldName !== "ref" && !isSafeAttrName(toKebabCase(fieldName))) {
@@ -213,13 +192,11 @@ function checkFieldDefinition(
   }
   if (field.enum) {
     for (const v of field.enum) {
-      if (typeof v !== field.type) {
-        throw new Error(`Schema ${ctx}: enum value "${String(v)}" does not match type "${field.type}"`);
-      }
+      if (typeof v !== field.type) throw new Error(`Schema ${ctx}: enum value "${String(v)}" does not match type "${field.type}"`);
     }
   }
-  assertPartyFieldsExist(field.read, siblings, ctx);
-  assertPartyFieldsExist(field.write, siblings, ctx);
+  assertAccessRuleValid(field.read, siblings, schemas, ctx, allowItemId);
+  assertAccessRuleValid(field.write, siblings, schemas, ctx, allowItemId);
   assertEditableWhenFields(field.editableWhen, siblings, ctx, "editableWhen");
   if (field.fill) {
     const f = field.fill;
@@ -260,7 +237,7 @@ function checkFieldDefinition(
     if (field.type !== "string") throw new Error(`Schema ${ctx}: moves require type "string"`);
     for (const move of field.moves) {
       const mCtx = `${ctx} move to "${move.to}"`;
-      assertPartyFieldsExist(move.by, siblings, mCtx);
+      assertAccessRuleValid(move.by, siblings, schemas, mCtx, allowItemId);
       if (field.enum) {
         if (!field.enum.includes(move.to)) throw new Error(`Schema ${ctx}: move destination "${move.to}" is not in enum`);
         for (const fromVal of Array.isArray(move.from) ? move.from : [move.from]) {
@@ -281,6 +258,16 @@ function checkFieldDefinition(
   }
   if (field.ref) {
     if (field.type !== "string") throw new Error(`Schema ${ctx}: ref requires type "string"`);
+    const refPairs: Array<[string, string]> = [];
+    if (field.ref.sameField) {
+      for (const sf of Array.isArray(field.ref.sameField) ? field.ref.sameField : [field.ref.sameField]) refPairs.push([sf, sf]);
+    }
+    for (const [srcF, tgtF] of Object.entries(field.ref.matchFields ?? {})) refPairs.push([srcF, tgtF]);
+    for (const [srcF] of refPairs) {
+      if (!(srcF in siblings) && !(parentFields && srcF in parentFields)) {
+        throw new Error(`Schema ${ctx}: ref match field "${srcF}" does not exist on item`);
+      }
+    }
     const refSchema = schemas[field.ref.doc];
     if (refSchema) {
       const refCol = refSchema.collections?.[field.ref.collection];
@@ -290,6 +277,11 @@ function checkFieldDefinition(
       for (const wk of Object.keys(field.ref.where ?? {})) {
         if (!(wk in refCol.fields)) {
           throw new Error(`Schema ${ctx}: ref where field "${wk}" not found in "${field.ref.doc}/${field.ref.collection}"`);
+        }
+      }
+      for (const [, tgtF] of refPairs) {
+        if (tgtF !== "$id" && !(tgtF in refCol.fields)) {
+          throw new Error(`Schema ${ctx}: ref target match field "${tgtF}" not found in "${field.ref.doc}/${field.ref.collection}"`);
         }
       }
     }
@@ -315,9 +307,9 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
   for (const [docName, schema] of Object.entries(schemas)) {
     if (!VALID_DOC_NAME.test(docName)) throw new Error(`Invalid schema document name "${docName}"`);
     const topFields = schema.fields ?? {};
-    assertPartyFieldsExist(schema.write, topFields, `"${docName}"`);
+    assertAccessRuleValid(schema.write, topFields, schemas, `"${docName}"`, false);
     for (const [name, field] of Object.entries(topFields)) {
-      checkFieldDefinition(docName, name, `/${name}`, field, topFields, undefined, schemas, rolesSource);
+      checkFieldDefinition(docName, name, `/${name}`, field, topFields, undefined, schemas, rolesSource, false);
     }
 
     for (const [colName, col] of Object.entries(schema.collections ?? {})) {
@@ -328,10 +320,12 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
           throw new Error(`Schema ${colCtx}: capabilityField "${col.capabilityField}" must be a string field`);
         }
       }
-      for (const rule of [col.write, col.add, col.remove, col.readItem]) assertPartyFieldsExist(rule, col.fields, colCtx);
+      for (const rule of [col.write, col.add, col.remove, col.readItem]) {
+        assertAccessRuleValid(rule, col.fields, schemas, colCtx, true);
+      }
       assertEditableWhenFields(col.removableWhen, col.fields, colCtx, "removableWhen");
       for (const [fName, field] of Object.entries(col.fields)) {
-        checkFieldDefinition(docName, fName, `/${colName}/*/${fName}`, field, col.fields, col.nested, schemas, rolesSource);
+        checkFieldDefinition(docName, fName, `/${colName}/*/${fName}`, field, col.fields, col.nested, schemas, rolesSource, true);
       }
       for (const [nName, nested] of Object.entries(col.nested ?? {})) {
         if (nested.minItems !== undefined && nested.maxItems !== undefined && nested.minItems > nested.maxItems) {
@@ -339,7 +333,7 @@ export function validateSchemas(schemas: DocumentSchemas, rolesSource?: RolesSou
         }
         assertEditableWhenFields(nested.editableWhen, col.fields, `${colCtx} nested "${nName}"`, "editableWhen");
         for (const [nfName, nf] of Object.entries(nested.fields)) {
-          checkFieldDefinition(docName, nfName, `/${colName}/*/${nName}/*/${nfName}`, nf, nested.fields, undefined, schemas, rolesSource);
+          checkFieldDefinition(docName, nfName, `/${colName}/*/${nName}/*/${nfName}`, nf, nested.fields, undefined, schemas, rolesSource, false, col.fields);
         }
       }
       for (const eff of col.effects ?? []) {

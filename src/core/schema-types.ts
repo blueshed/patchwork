@@ -64,9 +64,13 @@ export interface FieldRefRule {
   collection: string;
   /** Optional predicate the referenced target item must satisfy (e.g. `{ status: "active" }`). */
   where?: WhereFilter;
+  /** Require source item (or parent item for nested rows) and referenced target item to share equal value(s) on these field(s), e.g. `"bookId"`. */
+  sameField?: string | string[];
+  /** Require source item field (`key`) to match referenced target item field (`value`, or `"$id"`). */
+  matchFields?: Record<string, string>;
   /** Refusal template when target is missing; supports `{value}`, `{field}`, `{doc}`, `{collection}`. */
   missingMessage?: string;
-  /** Refusal template when target fails `where`; supports `{value}`, `{field}`, `{id}`, and target scalar fields. */
+  /** Refusal template when target fails `where` or `sameField`/`matchFields`; supports `{value}`, `{field}`, `{id}`, and target scalar fields. */
   message?: string;
 }
 
@@ -136,7 +140,7 @@ export interface FieldSchema {
   fillMessage?: string;
   moves?: MoveRule[];
   invalidMoveMessage?: string;
-  /** Requires this string value to exist in another document's keyed collection (and optionally match `where`). */
+  /** Requires this string value to exist in another document's keyed collection (and optionally match `where` / `sameField` / `matchFields`). */
   ref?: FieldRefRule;
   /** Requires this string value to be a member id currently holding the given role in `rolesSource`. */
   hasRole?: string | FieldRoleRule;

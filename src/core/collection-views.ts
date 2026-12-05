@@ -1,6 +1,6 @@
 import { isCapabilityActor, matchesAccessRule, type AccessRule } from "./access.ts";
 import { isRecord, VALID_DOC_NAME } from "./json-patch.ts";
-import { matchesWhere } from "./rules-checks.ts";
+import { collectGuardDocs, matchesWhere } from "./rules-checks.ts";
 import type { CollectionSchema, DocumentSchemas, FieldSchema, WhereFilter } from "./schema-types.ts";
 import type { ViewContext, ViewDefinition } from "./store.ts";
 
@@ -109,35 +109,22 @@ function assertFieldExists(
 ): void {
   if (field in col.fields) return;
   if (col.kind === "keyed" && idField !== false && field === idField) return;
-  throw new Error(
-    `Collection view "${viewName}": ${context} references unknown field "${field}"`,
-  );
+  throw new Error(`Collection view "${viewName}": ${context} references unknown field "${field}"`);
 }
 
 /**
  * Boot-time self-check for declarative collection views. Catches typos in source doc/collection
  * names, field references, sum rollup types, pagination bounds, and output key collisions.
  */
-export function validateCollectionViews(
-  views: CollectionViewDefinition[],
-  schemas?: DocumentSchemas,
-): void {
+export function validateCollectionViews(views: CollectionViewDefinition[], schemas?: DocumentSchemas): void {
   const seen = new Set<string>();
   for (const def of views) {
-    if (!VALID_DOC_NAME.test(def.name)) {
-      throw new Error(`Collection view has invalid name "${def.name}"`);
-    }
-    if (seen.has(def.name)) {
-      throw new Error(`Collection view "${def.name}" is declared more than once`);
-    }
+    if (!VALID_DOC_NAME.test(def.name)) throw new Error(`Collection view has invalid name "${def.name}"`);
+    if (seen.has(def.name)) throw new Error(`Collection view "${def.name}" is declared more than once`);
     seen.add(def.name);
 
-    if (!VALID_DOC_NAME.test(def.from)) {
-      throw new Error(`Collection view "${def.name}" has invalid source doc "${def.from}"`);
-    }
-    if (!def.collection || !def.collection.trim()) {
-      throw new Error(`Collection view "${def.name}" must specify a collection name`);
-    }
+    if (!VALID_DOC_NAME.test(def.from)) throw new Error(`Collection view "${def.name}" has invalid source doc "${def.from}"`);
+    if (!def.collection || !def.collection.trim()) throw new Error(`Collection view "${def.name}" must specify a collection name`);
 
     const itemsField = def.itemsField ?? "items";
     const idField = def.idField === undefined ? "id" : def.idField;
@@ -156,61 +143,37 @@ export function validateCollectionViews(
 
     const reserved = new Set<string>([itemsField, "total"]);
     if (def.searchFields?.length) reserved.add("q");
-    if (def.paginate) {
-      reserved.add("page");
-      reserved.add("limit");
-      reserved.add("totalPages");
-    }
+    if (def.paginate) { reserved.add("page"); reserved.add("limit"); reserved.add("totalPages"); }
 
     const sourceSchema = schemas?.[def.from];
-    if (schemas && !sourceSchema) {
-      throw new Error(`Collection view "${def.name}": unknown source document "${def.from}"`);
-    }
+    if (schemas && !sourceSchema) throw new Error(`Collection view "${def.name}": unknown source document "${def.from}"`);
     const sourceCol = sourceSchema?.collections?.[def.collection];
     if (sourceSchema && !sourceCol) {
-      throw new Error(
-        `Collection view "${def.name}": unknown collection "${def.collection}" on "${def.from}"`,
-      );
+      throw new Error(`Collection view "${def.name}": unknown collection "${def.collection}" on "${def.from}"`);
     }
 
     if (sourceCol) {
-      if (def.where) {
-        for (const field of Object.keys(def.where)) {
-          assertFieldExists(def.name, sourceCol, field, "where", idField);
-        }
-      }
+      for (const field of Object.keys(def.where ?? {})) assertFieldExists(def.name, sourceCol, field, "where", idField);
       for (const [param, field] of Object.entries(def.filterParams ?? {})) {
         assertFieldExists(def.name, sourceCol, field, `filterParams["${param}"]`, idField);
       }
-      for (const field of def.searchFields ?? []) {
-        assertFieldExists(def.name, sourceCol, field, "searchFields", idField);
-      }
-      for (const sort of normalizeSorts(def.sortBy)) {
-        assertFieldExists(def.name, sourceCol, sort.field, "sortBy", idField);
-      }
+      for (const field of def.searchFields ?? []) assertFieldExists(def.name, sourceCol, field, "searchFields", idField);
+      for (const sort of normalizeSorts(def.sortBy)) assertFieldExists(def.name, sourceCol, sort.field, "sortBy", idField);
     }
 
     for (const [rollupName, rollup] of Object.entries(def.rollups ?? {})) {
       if (reserved.has(rollupName)) {
-        throw new Error(
-          `Collection view "${def.name}": rollup "${rollupName}" collides with reserved field "${rollupName}"`,
-        );
+        throw new Error(`Collection view "${def.name}": rollup "${rollupName}" collides with reserved field "${rollupName}"`);
       }
       if (rollup.op === "sum") {
-        if (!rollup.field) {
-          throw new Error(`Collection view "${def.name}": sum rollup "${rollupName}" requires a field`);
-        }
+        if (!rollup.field) throw new Error(`Collection view "${def.name}": sum rollup "${rollupName}" requires a field`);
         if (sourceCol) {
           const fieldDef = sourceCol.fields[rollup.field];
           if (!fieldDef) {
-            throw new Error(
-              `Collection view "${def.name}": sum rollup "${rollupName}" references unknown field "${rollup.field}"`,
-            );
+            throw new Error(`Collection view "${def.name}": sum rollup "${rollupName}" references unknown field "${rollup.field}"`);
           }
           if (fieldDef.type !== "number") {
-            throw new Error(
-              `Collection view "${def.name}": sum rollup "${rollupName}" field "${rollup.field}" must be type "number"`,
-            );
+            throw new Error(`Collection view "${def.name}": sum rollup "${rollupName}" field "${rollup.field}" must be type "number"`);
           }
         }
       }
@@ -225,12 +188,9 @@ export function validateCollectionViews(
 
 /**
  * Compiles a declarative collection view into a `ViewDefinition` that automatically
- * inherits source `read`, `readItem`, and `capabilityField` access rules.
+ * inherits source `read`, `readItem` (including `{ scope }` guard docs), and `capabilityField` access rules.
  */
-export function createCollectionView(
-  def: CollectionViewDefinition,
-  schemas?: DocumentSchemas,
-): ViewDefinition {
+export function createCollectionView(def: CollectionViewDefinition, schemas?: DocumentSchemas): ViewDefinition {
   const sourceSchema = schemas?.[def.from];
   const sourceCol = sourceSchema?.collections?.[def.collection];
   const itemsField = def.itemsField ?? "items";
@@ -240,8 +200,13 @@ export function createCollectionView(
   const searchFields = def.searchFields ?? [];
   const rollupEntries = Object.entries(def.rollups ?? {});
 
-  const inheritedRead = def.read ?? sourceSchema?.read;
+  const guardDocs = collectGuardDocs(sourceSchema);
+  const deps = [...new Set([def.from, ...guardDocs])];
   const inheritedCapability = def.capability ?? Boolean(sourceCol?.capabilityField);
+  const inheritedRead =
+    def.read ??
+    sourceSchema?.read ??
+    (guardDocs.length > 0 ? (inheritedCapability ? { any: ["all", "holder"] } : "all") : undefined);
   const viewerScoped = Boolean(sourceCol?.readItem || sourceCol?.capabilityField || inheritedCapability);
   const queryParams = [
     ...Object.keys(def.filterParams ?? {}),
@@ -252,7 +217,7 @@ export function createCollectionView(
 
   return {
     name: def.name,
-    deps: [def.from],
+    deps,
     read: inheritedRead,
     capability: inheritedCapability,
     viewerScoped,
@@ -287,22 +252,14 @@ export function createCollectionView(
               if (cap.doc !== def.from || cap.collection !== def.collection) return false;
               if (sourceCol?.readItem) {
                 return matchesAccessRule(sourceCol.readItem, actor, {
-                  doc: def.from,
-                  collection: def.collection,
-                  itemId: key,
-                  item,
-                  roles,
+                  doc: def.from, collection: def.collection, itemId: key, item, roles, docs,
                 });
               }
               return cap.itemId === key;
             }
             if (sourceCol?.readItem) {
               return matchesAccessRule(sourceCol.readItem, actor, {
-                doc: def.from,
-                collection: def.collection,
-                itemId: key,
-                item,
-                roles,
+                doc: def.from, collection: def.collection, itemId: key, item, roles, docs,
               });
             }
             return true;
